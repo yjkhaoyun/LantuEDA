@@ -1147,18 +1147,56 @@ if( APPLE )
 endif()
 
 if( WIN32 )
+    #================================================
+    # LantuEDA 内置 Freerouting 自动布线引擎自动同步与安装打包
+    #================================================
+    set( LANTU_FREEROUTING_DIR "${CMAKE_SOURCE_DIR}/thirdparty_bins/freerouting" )
+
+    if( EXISTS "${LANTU_FREEROUTING_DIR}/freerouting.exe" )
+        message( STATUS "Found bundled Freerouting autorouter: ${LANTU_FREEROUTING_DIR}" )
+
+        # 1. 安装阶段自动打包进 bin/freerouting（过滤本地日志与辅助脚本）
+        install( DIRECTORY "${LANTU_FREEROUTING_DIR}"
+                 DESTINATION "${KICAD_BIN}"
+                 COMPONENT binary
+                 PATTERN "logs" EXCLUDE
+                 PATTERN "generate_tree.js" EXCLUDE
+                 PATTERN "directory_tree.txt" EXCLUDE )
+
+        # 2. 本地开发调试阶段：编译 kicad 后增量同步至 kicad.exe 同级的 freerouting/ 目录
+# 2. 本地开发调试阶段：编译完成后增量同步至 kicad.exe 同级的 freerouting/ 目录
+        if( TARGET kicad )
+            add_custom_target( lantu_sync_freerouting ALL
+                COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:kicad>/freerouting"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${LANTU_FREEROUTING_DIR}/freerouting.exe"
+                    "$<TARGET_FILE_DIR:kicad>/freerouting/freerouting.exe"
+                COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+                    "${LANTU_FREEROUTING_DIR}/app"
+                    "$<TARGET_FILE_DIR:kicad>/freerouting/app"
+                COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+                    "${LANTU_FREEROUTING_DIR}/runtime"
+                    "$<TARGET_FILE_DIR:kicad>/freerouting/runtime"
+                COMMENT "同步内置 Freerouting 自动布线引擎至输出目录..."
+            )
+            add_dependencies( lantu_sync_freerouting kicad )
+        endif()
+    else()
+        message( STATUS "Bundled Freerouting not found at ${LANTU_FREEROUTING_DIR} (skip bundling)." )
+    endif()
+
     # 在系统里寻找 Inno Setup 核心编译器 (支持 Inno 7 和 6)
-    find_program( INNO_COMPILER 
-        NAMES iscc iscc.exe 
-        PATHS "C:/Program Files (x86)/Inno Setup 7" 
-              "C:/Program Files (x86)/Inno Setup 6" 
-              "C:/Program Files/Inno Setup 7" 
+    find_program( INNO_COMPILER
+        NAMES iscc iscc.exe
+        PATHS "C:/Program Files (x86)/Inno Setup 7"
+              "C:/Program Files (x86)/Inno Setup 6"
+              "C:/Program Files/Inno Setup 7"
     )
-    
+
     if( INNO_COMPILER )
         # 把 .iss.in 里面的路径变量替换为当前电脑的实际编译路径
         configure_file( ${CMAKE_SOURCE_DIR}/Lantugo_EDA.iss.in ${CMAKE_BINARY_DIR}/Lantugo_EDA.iss @ONLY )
-        
+
         # 增加一个专用的自动化打包编译目标：create_installer
         add_custom_target( create_installer
             COMMAND ${INNO_COMPILER} "${CMAKE_BINARY_DIR}/Lantugo_EDA.iss"

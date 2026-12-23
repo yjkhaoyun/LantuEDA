@@ -32,6 +32,7 @@
 
 #include <map>
 #include <memory>
+#include <unordered_set>
 
 #include <core/typeinfo.h>
 #include <geometry/shape_poly_set.h>
@@ -85,6 +86,15 @@ class SPECCTRA_DB;
  * @param aFullFilename specctra file name
  */
 void ExportBoardToSpecctraFile( BOARD* aBoard, const wxString& aFullFilename );
+
+/**
+ * @brief Export board to DSN file for LantuEDA built-in autorouter, skipping routing for specified nets
+ * @param aBoard board object
+ * @param aFullFilename specctra file name
+ * @param aIgnoredNets net names to exclude from routing (e.g. GND); physical pads stay for clearance
+ */
+void ExportBoardToSpecctraFileForAutoroute( BOARD* aBoard, const wxString& aFullFilename,
+                                            const std::unordered_set<wxString>& aIgnoredNets );
 
 
 /**

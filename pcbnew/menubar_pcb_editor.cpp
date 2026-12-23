@@ -3,7 +3,7 @@
  *
  * Copyright (C) 2017 Jean-Pierre Charras, jp.charras at wanadoo.fr
  * Copyright (C) 2012 SoftPLC Corporation, Dick Hollenbeck <dick@softplc.com>
- * Copyright (C) 2012 Wayne Stambaugh <stambaughw@gmail.com>
+ * Copyright (C) 2012 Wayne Stambaugh <stambaughw@verizon.net>
  * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
  *
  * This program is free software; you can redistribute it and/or
@@ -21,6 +21,7 @@
  */
 
 #include <advanced_config.h>
+#include <autorouter/lantu_autorouter.h>
 #include <bitmaps.h>
 #include <file_history.h>
 #include <kiface_base.h>
@@ -34,6 +35,8 @@
 #include <tools/pcb_actions.h>
 #include <tools/pcb_selection_tool.h>
 #include <widgets/wx_menubar.h>
+
+#include <unordered_set>
 
 
 void PCB_EDIT_FRAME::doReCreateMenuBar()
@@ -396,6 +399,41 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
     routeMenu->Add( PCB_ACTIONS::tuneSingleTrack );
     routeMenu->Add( PCB_ACTIONS::tuneDiffPair );
     routeMenu->Add( PCB_ACTIONS::tuneSkew );
+
+    // LantuEDA 一键自动布线入口（ID 必须小于 32767，避免 Win32 WM_COMMAND 有符号 16 位溢出）
+    routeMenu->AppendSeparator();
+    constexpr int ID_LANTU_AUTO_ROUTE = 26950;
+    routeMenu->Append( ID_LANTU_AUTO_ROUTE,
+                       wxString::FromUTF8( "一键自动布线...\tCtrl+Shift+R" ),
+                       wxString::FromUTF8( "配置布线规则与忽略网络，内置 Freerouting 渐进式自动布线" ) );
+
+    routeMenu->Bind( wxEVT_MENU,
+                     [this]( wxCommandEvent& )
+                     {
+                         CallAfter( [this]() { LantuAutorouter::ShowDialog( this ); } );
+                     },
+                     ID_LANTU_AUTO_ROUTE );
+
+    static std::unordered_set<const PCB_EDIT_FRAME*> s_lantuAutorouteBoundFrames;
+
+    if( s_lantuAutorouteBoundFrames.insert( this ).second )
+    {
+        Bind( wxEVT_MENU,
+              [this]( wxCommandEvent& )
+              {
+                  CallAfter( [this]() { LantuAutorouter::ShowDialog( this ); } );
+              },
+              ID_LANTU_AUTO_ROUTE );
+
+        Bind( wxEVT_DESTROY,
+              [this]( wxWindowDestroyEvent& aEvt )
+              {
+                  if( aEvt.GetEventObject() == this )
+                      s_lantuAutorouteBoundFrames.erase( this );
+
+                  aEvt.Skip();
+              } );
+    }
 
     routeMenu->AppendSeparator();
     routeMenu->Add( PCB_ACTIONS::routerSettingsDialog );

@@ -16,7 +16,7 @@ OutputDir=@CMAKE_BINARY_DIR@\installer_output
 OutputBaseFilename=LantuEDA-Setup-x64
 
 ; 安装包图标与现代向导样式
-SetupIconFile=D:\c-project\LantuEDA\resources\msw\icon_kicad.ico
+SetupIconFile=@CMAKE_SOURCE_DIR@\resources\msw\icon_kicad.ico
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -33,13 +33,16 @@ Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; GroupDescripti
 ; 1. 自动抓取 CMake install 目录下的所有零散文件，并剔除庞大的 .pdb/.ilk/.lib/.exp 调试符号文件
 Source: "@CMAKE_INSTALL_PREFIX@\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.pdb,*.ilk,*.lib,*.exp"
 
-; 2. 自动去 vcpkg 仓库抓取所有的第三方图形库/底层引擎 DLL (省去手动复制！)
+; 2. 兜底抓取内置 Freerouting 绿色自动布线引擎（确保安装包自带无头自动布线能力，自动过滤 logs 与脚本）
+Source: "@CMAKE_SOURCE_DIR@\thirdparty_bins\freerouting\*"; DestDir: "{app}\bin\freerouting"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Excludes: "logs,logs\*,generate_tree.js,directory_tree.txt"
+
+; 3. 自动去 vcpkg 仓库抓取所有的第三方图形库/底层引擎 DLL (省去手动复制！)
 Source: "@CMAKE_BINARY_DIR@\vcpkg_installed\x64-windows\bin\*.dll"; DestDir: "{app}\bin"; Flags: ignoreversion
 
 [Icons]
-; 自动在用户桌面和开始菜单生成快捷方式，直接指向 bin 里面的 kicad.exe
-Name: "{autodesktop}\蓝兔智营 EDA"; Filename: "{app}\bin\kicad.exe"; WorkingDir: "{app}\bin"; IconFilename: "D:\c-project\LantuEDA\resources\msw\icon_kicad.ico"; Tasks: desktopicon
-Name: "{group}\蓝兔智营 EDA"; Filename: "{app}\bin\kicad.exe"; WorkingDir: "{app}\bin"; IconFilename: "D:\c-project\LantuEDA\resources\msw\icon_kicad.ico"
+; 自动在用户桌面和开始菜单生成快捷方式，直接指向 bin 里面的 kicad.exe（自动复用 kicad.exe 内嵌图标）
+Name: "{autodesktop}\蓝兔智营 EDA"; Filename: "{app}\bin\kicad.exe"; WorkingDir: "{app}\bin"; Tasks: desktopicon
+Name: "{group}\蓝兔智营 EDA"; Filename: "{app}\bin\kicad.exe"; WorkingDir: "{app}\bin"
 
 [Run]
 Filename: "{app}\bin\kicad.exe"; Description: "立即运行 蓝兔智营 EDA"; Flags: nowait postinstall skipifsilent

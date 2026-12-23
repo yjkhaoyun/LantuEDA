@@ -32,6 +32,7 @@
 #include <project/net_settings.h>
 #include <set>
 #include <map>
+#include <unordered_set>
 
 #include <wx/log.h>
 
@@ -106,6 +107,32 @@ bool PCB_EDIT_FRAME::ExportSpecctraFile( const wxString& aFullFilename )
 namespace DSN
 {
 
+namespace
+{
+thread_local const std::unordered_set<wxString>* s_lantuIgnoredNets = nullptr;
+
+struct SCOPED_IGNORED_NETS
+{
+    const std::unordered_set<wxString>* prev;
+
+    explicit SCOPED_IGNORED_NETS( const std::unordered_set<wxString>* aNets ) :
+            prev( s_lantuIgnoredNets )
+    {
+        s_lantuIgnoredNets = aNets;
+    }
+
+    ~SCOPED_IGNORED_NETS()
+    {
+        s_lantuIgnoredNets = prev;
+    }
+};
+
+static bool isIgnoredForAutoroute( const wxString& aNetName )
+{
+    return s_lantuIgnoredNets && s_lantuIgnoredNets->contains( aNetName );
+}
+} // namespace
+
 
 void ExportBoardToSpecctraFile( BOARD* aBoard, const wxString& aFullFilename )
 {
@@ -139,6 +166,14 @@ void ExportBoardToSpecctraFile( BOARD* aBoard, const wxString& aFullFilename )
         db.RevertFOOTPRINTs( aBoard );
         throw;
     }
+}
+
+
+void ExportBoardToSpecctraFileForAutoroute( BOARD* aBoard, const wxString& aFullFilename,
+                                            const std::unordered_set<wxString>& aIgnoredNets )
+{
+    SCOPED_IGNORED_NETS guard( aIgnoredNets.empty() ? nullptr : &aIgnoredNets );
+    ExportBoardToSpecctraFile( aBoard, aFullFilename );
 }
 
 
@@ -811,7 +846,7 @@ IMAGE* SPECCTRA_DB::makeIMAGE( BOARD* aBoard, FOOTPRINT* aFootprint )
         PATH*      path;
 
         if( graphic->IsOnLayer( F_CrtYd ) || graphic->IsOnLayer( B_CrtYd ) )
-            continue; // Courtyard already handled above 
+            continue; // Courtyard already handled above
 
         switch( graphic->GetShape() )
         {
@@ -1534,6 +1569,10 @@ void SPECCTRA_DB::FromBOARD( BOARD* aBoard )
                 {
                     NET* net = m_nets[netcode];
 
+                    // Skip generating routing ratlines for ignored nets (e.g. GND) while keeping physical pads
+                    if( isIgnoredForAutoroute( From_UTF8( net->m_net_id.c_str() ) ) )
+                        continue;
+
                     net->m_pins.push_back( empty );
 
                     PIN_REF& pin_ref = net->m_pins.back();
@@ -1588,7 +1627,8 @@ void SPECCTRA_DB::FromBOARD( BOARD* aBoard )
         {
             NET* net = m_nets[n];
 
-            if( net->m_pins.size() )
+            // Keep empty net entries for ignored nets so existing zones/locked wires/classes remain valid in DSN
+            if( net->m_pins.size() || isIgnoredForAutoroute( From_UTF8( net->m_net_id.c_str() ) ) )
             {
                 // give ownership to pcb->network
                 m_pcb->m_network->m_nets.push_back( net );

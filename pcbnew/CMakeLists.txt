@@ -418,6 +418,7 @@ set( PCBNEW_CLASS_SRCS
     autorouter/ar_autoplacer.cpp
     autorouter/ar_matrix.cpp
     autorouter/autoplace_tool.cpp
+    autorouter/lantu_autorouter.cpp
 
     array_pad_number_provider.cpp
     board_loader.cpp
@@ -867,7 +868,7 @@ if( APPLE )
         )
 
     install( CODE "
-        set( KICAD_CMAKE_MODULE_PATH \"${KICAD_CMAKE_MODULE_PATH}\" )
+        set( KICAD_CMAKE_MODULE_PATH \"${CMAKE_CMAKE_MODULE_PATH}\" )
         set( KICAD_BIN \"${KICAD_BIN}\" )
         set( OSX_BUNDLE_INSTALL_BIN_DIR \"${OSX_BUNDLE_INSTALL_BIN_DIR}\" )
         set( OSX_BUNDLE_INSTALL_LIB_DIR \"${OSX_BUNDLE_INSTALL_LIB_DIR}\" )
