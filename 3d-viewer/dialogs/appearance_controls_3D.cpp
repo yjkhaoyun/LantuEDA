@@ -22,6 +22,7 @@
 
 #include <dialogs/appearance_controls_3D.h>
 
+#include <lantu_layer_i18n.h>
 #include <bitmaps.h>
 #include <settings/color_settings.h>
 #include <confirm.h>
@@ -54,25 +55,26 @@
 /// Template for object appearance settings
 const APPEARANCE_CONTROLS_3D::APPEARANCE_SETTING_3D APPEARANCE_CONTROLS_3D::s_layerSettings[] = {
 
+    // 按嘉立创 EDA 专业版常用频率排序（与 2D PCB 右侧图层面板保持一致）
     //        text                           id                        tooltip
     RR( _HKI( "Board Body" ),    LAYER_3D_BOARD,             _HKI( "Show board body" ) ),
     RR( _HKI( "Plated Barrels" ),LAYER_3D_PLATED_BARRELS,    _HKI( "Show barrels of plated through-holes and vias" ) ),
     RR(  wxS( "F.Cu" ),          LAYER_3D_COPPER_TOP,        _HKI( "Show front copper / surface finish color" ) ),
     RR(  wxS( "B.Cu" ),          LAYER_3D_COPPER_BOTTOM,     _HKI( "Show back copper / surface finish color" ) ),
-    RR( _HKI( "Adhesive" ),      LAYER_3D_ADHESIVE,          _HKI( "Show adhesive" ) ),
-    RR( _HKI( "Solder Paste" ),  LAYER_3D_SOLDERPASTE,       _HKI( "Show solder paste" ) ),
     RR(  wxS( "F.Silkscreen" ),  LAYER_3D_SILKSCREEN_TOP,    _HKI( "Show front silkscreen" ) ),
     RR(  wxS( "B.Silkscreen" ),  LAYER_3D_SILKSCREEN_BOTTOM, _HKI( "Show back silkscreen" ) ),
     RR(  wxS( "F.Mask" ),        LAYER_3D_SOLDERMASK_TOP,    _HKI( "Show front solder mask" ) ),
     RR(  wxS( "B.Mask" ),        LAYER_3D_SOLDERMASK_BOTTOM, _HKI( "Show back solder mask" ) ),
+    RR( _HKI( "Solder Paste" ),  LAYER_3D_SOLDERPASTE,       _HKI( "Show solder paste" ) ),
+    RR(  wxS( "F.Courtyard" ),   LAYER_3D_F_COURTYARD,       _HKI( "Show front courtyard layer" ) ),
+    RR(  wxS( "B.Courtyard" ),   LAYER_3D_B_COURTYARD,       _HKI( "Show back courtyard layer" ) ),
+    RR(  wxS( "F.Fab" ),         LAYER_3D_F_FAB,             _HKI( "Show front fabrication layer" ) ),
+    RR(  wxS( "B.Fab" ),         LAYER_3D_B_FAB,             _HKI( "Show back fabrication layer" ) ),
     RR(  wxS( "User.Drawings" ), LAYER_3D_USER_DRAWINGS,     _HKI( "Show user drawings layer" ) ),
     RR(  wxS( "User.Comments" ), LAYER_3D_USER_COMMENTS,     _HKI( "Show user comments layer" ) ),
     RR(  wxS( "User.Eco1" ),     LAYER_3D_USER_ECO1,         _HKI( "Show user ECO1 layer" ) ),
     RR(  wxS( "User.Eco2" ),     LAYER_3D_USER_ECO2,         _HKI( "Show user ECO2 layer" ) ),
-    RR(  wxS( "F.Fab" ),         LAYER_3D_F_FAB,             _HKI( "Show front fabrication layer" ) ),
-    RR(  wxS( "B.Fab" ),         LAYER_3D_B_FAB,             _HKI( "Show back fabrication layer" ) ),
-    RR(  wxS( "F.Courtyard" ),   LAYER_3D_F_COURTYARD,       _HKI( "Show front courtyard layer" ) ),
-    RR(  wxS( "B.Courtyard" ),   LAYER_3D_B_COURTYARD,       _HKI( "Show back courtyard layer" ) ),
+    RR( _HKI( "Adhesive" ),      LAYER_3D_ADHESIVE,          _HKI( "Show adhesive" ) ),
     RR(  wxS( "User.1" ),        LAYER_3D_USER_1,            _HKI( "Show user defined layer 1" ) ),
     RR(  wxS( "User.2" ),        LAYER_3D_USER_2,            _HKI( "Show user defined layer 2" ) ),
     RR(  wxS( "User.3" ),        LAYER_3D_USER_3,            _HKI( "Show user defined layer 3" ) ),
@@ -621,6 +623,8 @@ void APPEARANCE_CONTROLS_3D::rebuildLayers()
                 if( boardLayer != UNDEFINED_LAYER )
                     layerName = m_frame->GetBoard()->GetLayerName( boardLayer );
 
+                layerName = LantuTranslateLayerName( layerName );
+
                 wxStaticText* label = new wxStaticText( m_windowLayers, layer, layerName );
                 label->Wrap( -1 );
                 label->SetToolTip( aSetting->GetTooltip() );
@@ -647,7 +651,7 @@ void APPEARANCE_CONTROLS_3D::rebuildLayers()
                             } );
 
                     wxString tip;
-                    tip.Printf( _( "Show or hide %s" ), aSetting->GetLabel().Lower() );
+                    tip.Printf( _( "Show or hide %s" ), layerName );
                     btn_visible->SetToolTip( tip );
 
                     aSetting->m_Ctl_visibility = btn_visible;
