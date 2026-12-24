@@ -25,22 +25,21 @@
 
 #include <advanced_config.h>
 #include <api/api_plugin_manager.h>
+#include <autorouter/lantu_autorouter.h>
 #include <bitmaps.h>
 #include <board.h>
 #include <board_design_settings.h>
 #include <eda_text.h>
 #include <footprint.h>
+#include <layer_ids.h>
 #include <pcb_field.h>
 #include <kiface_base.h>
 #include <kiplatform/ui.h>
 #include <macros.h>
 #include <pcb_edit_frame.h>
-#include <pcb_field.h>
 #include <pcb_layer_box_selector.h>
 #include <pcbnew_id.h>
 #include <pcbnew_settings.h>
-#include <eda_text.h>
-#include <pcb_field.h>
 #include <pgm_base.h>
 #include <settings/common_settings.h>
 #include <router/pns_routing_settings.h>
@@ -62,17 +61,33 @@
 #include <widgets/net_inspector_panel.h>
 #include <widgets/pcb_search_pane.h>
 #include <widgets/wx_aui_utils.h>
+#include <wx/button.h>
 #include <wx/wupdlock.h>
 #include <wx/combobox.h>
 #include <toolbars_pcb_editor.h>
 #include <settings/settings_manager.h>
-#include <eda_text.h>
 #include <tools/pcb_control.h>
 #include <pcb_draw_panel_gal.h>
 #include <drawing_sheet/ds_proxy_view_item.h>
 
 /* Data to build the layer pair indicator button */
 static wxBitmapBundle LayerPairBitmap;
+
+namespace
+{
+// LantuEDA 顶部快捷按钮控件定义（对标嘉立创专业版）
+ACTION_TOOLBAR_CONTROL s_lantuBoardOutlineBtnCtrl(
+        "control.LantuBoardOutlineBtn",
+        wxString::FromUTF8( "放置板框" ),
+        wxString::FromUTF8( "自动切换到边框层 (Edge.Cuts) 并绘制闭合矩形电路板外框" ),
+        { FRAME_PCB_EDITOR } );
+
+ACTION_TOOLBAR_CONTROL s_lantuAutorouteBtnCtrl(
+        "control.LantuAutorouteBtn",
+        wxString::FromUTF8( "一键自动布线" ),
+        wxString::FromUTF8( "设置规则并启动内置 Freerouting 渐进式自动布线 (Ctrl+Shift+R)" ),
+        { FRAME_PCB_EDITOR } );
+} // namespace
 
 
 void PCB_EDIT_FRAME::PrepareLayerIndicator( bool aForceRebuild )
@@ -125,8 +140,9 @@ ACTION_TOOLBAR_CONTROL PCB_ACTION_TOOLBAR_CONTROLS::viaDiameter( "control.PCBVia
                                                                  _( "Via diameter selector" ),
                                                                  _( "Control to select the via diameter" ),
                                                                  { FRAME_PCB_EDITOR } );
-ACTION_TOOLBAR_CONTROL PCB_ACTION_TOOLBAR_CONTROLS::viaStack( "control.PCBViaStack", _( "Microvia stack selector" ),
-                                                              _( "Control to select the microvia stack preset" ),
+ACTION_TOOLBAR_CONTROL PCB_ACTION_TOOLBAR_CONTROLS::viaStack( "control.PCBViaStack",
+                                                              wxString::FromUTF8( "微孔叠层选择器" ),
+                                                              wxString::FromUTF8( "选择微孔叠层预设" ),
                                                               { FRAME_PCB_EDITOR } );
 ACTION_TOOLBAR_CONTROL PCB_ACTION_TOOLBAR_CONTROLS::currentVariant( "control.PCBCurrentVariant",
                                                                     _( "Current variant" ),
@@ -396,12 +412,14 @@ std::optional<TOOLBAR_CONFIGURATION> PCB_EDIT_TOOLBAR_SETTINGS::DefaultToolbarCo
         config.AppendSeparator()
               .AppendControl( PCB_ACTION_TOOLBAR_CONTROLS::viaDiameter );
 
-        config.AppendSeparator()
-              .AppendControl( PCB_ACTION_TOOLBAR_CONTROLS::viaStack );
-
+        // 已默认隐藏低频的 Microvia stack 下拉框，腾出空间挂载「放置板框」与「一键自动布线」快捷按钮
         config.AppendSeparator()
               .AppendControl( ACTION_TOOLBAR_CONTROLS::layerSelector )
               .AppendAction( PCB_ACTIONS::selectLayerPair );
+
+        config.AppendSeparator()
+              .AppendControl( s_lantuBoardOutlineBtnCtrl )
+              .AppendControl( s_lantuAutorouteBtnCtrl );
 
         config.AppendSeparator()
               .AppendControl( ACTION_TOOLBAR_CONTROLS::gridSelect );
@@ -472,14 +490,61 @@ void PCB_EDIT_FRAME::configureToolbars()
                                              0, nullptr );
         }
 
-        m_SelViaStackBox->SetToolTip( _( "Select the microvia stack preset placed by the "
-                                         "microvia stack tool." ) );
+        m_SelViaStackBox->SetToolTip( wxString::FromUTF8( "选择微孔叠层工具使用的微孔叠层预设" ) );
 
         UpdateViaStackSelectBox( m_SelViaStackBox );
         aToolbar->Add( m_SelViaStackBox );
     };
 
     RegisterCustomToolbarControlFactory( PCB_ACTION_TOOLBAR_CONTROLS::viaStack, viaStackSelectorFactory );
+
+    // LantuEDA 一键放置板框快捷按钮
+    auto lantuBoardOutlineBtnFactory =
+            [this]( ACTION_TOOLBAR* aToolbar )
+            {
+                wxButton* btn = new wxButton( aToolbar, wxID_ANY,
+                                              wxString::FromUTF8( "放置板框" ),
+                                              wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT );
+                btn->SetToolTip( wxString::FromUTF8( "自动切换到边框层 (Edge.Cuts) 并绘制闭合矩形电路板外框" ) );
+                btn->Bind( wxEVT_BUTTON,
+                           [this]( wxCommandEvent& )
+                           {
+                               CallAfter( [this]()
+                               {
+                                   SetActiveLayer( Edge_Cuts );
+                                   if( m_toolManager )
+                                       m_toolManager->RunAction( PCB_ACTIONS::drawRectangle );
+                                   if( GetCanvas() )
+                                       GetCanvas()->SetFocus();
+                               } );
+                           } );
+
+                aToolbar->Add( btn );
+            };
+
+    RegisterCustomToolbarControlFactory( s_lantuBoardOutlineBtnCtrl, lantuBoardOutlineBtnFactory );
+
+    // LantuEDA 一键自动布线快捷按钮
+    auto lantuAutorouteBtnFactory =
+            [this]( ACTION_TOOLBAR* aToolbar )
+            {
+                wxButton* btn = new wxButton( aToolbar, wxID_ANY,
+                                              wxString::FromUTF8( "一键自动布线" ),
+                                              wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT );
+                btn->SetToolTip( wxString::FromUTF8( "设置规则并启动内置 Freerouting 渐进式自动布线 (Ctrl+Shift+R)" ) );
+                btn->Bind( wxEVT_BUTTON,
+                           [this]( wxCommandEvent& )
+                           {
+                               CallAfter( [this]()
+                               {
+                                   LantuAutorouter::ShowDialog( this );
+                               } );
+                           } );
+
+                aToolbar->Add( btn );
+            };
+
+    RegisterCustomToolbarControlFactory( s_lantuAutorouteBtnCtrl, lantuAutorouteBtnFactory );
 
     // Variant selection drop down control on main tool bar
     auto variantSelectionCtrlFactory =
@@ -528,7 +593,7 @@ void PCB_EDIT_FRAME::ClearToolbarControl( int aId )
     {
     case ID_AUX_TOOLBAR_PCB_TRACK_WIDTH:    m_SelTrackWidthBox = nullptr;   break;
     case ID_AUX_TOOLBAR_PCB_VIA_SIZE:       m_SelViaSizeBox = nullptr;      break;
-    case ID_AUX_TOOLBAR_PCB_VIA_STACK: m_SelViaStackBox = nullptr; break;
+    case ID_AUX_TOOLBAR_PCB_VIA_STACK:      m_SelViaStackBox = nullptr;     break;
     case ID_AUX_TOOLBAR_PCB_VARIANT_SELECT: m_CurrentVariantCtrl = nullptr; break;
     }
 }
@@ -779,13 +844,13 @@ void PCB_EDIT_FRAME::UpdateViaStackSelectBox( wxChoice* aViaStackSelectBox )
     const std::vector<VIA_STACK_PRESET>& presets = GetDesignSettings().m_ViaStackPresets;
 
     if( presets.empty() )
-        aViaStackSelectBox->Append( _( "Microvia stack: none defined" ) );
+        aViaStackSelectBox->Append( wxString::FromUTF8( "微孔叠层：未定义" ) );
 
     for( const VIA_STACK_PRESET& preset : presets )
-        aViaStackSelectBox->Append( wxString::Format( _( "Microvia stack: %s" ), preset.m_Name ) );
+        aViaStackSelectBox->Append( wxString::Format( wxString::FromUTF8( "微孔叠层：%s" ), preset.m_Name ) );
 
     aViaStackSelectBox->Append( wxT( "---" ) );
-    aViaStackSelectBox->Append( _( "Edit Pre-defined Microvia Stacks..." ) );
+    aViaStackSelectBox->Append( wxString::FromUTF8( "编辑预定义微孔叠层..." ) );
 
     int idx = GetDesignSettings().GetViaStackIndex();
 

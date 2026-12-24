@@ -20,6 +20,7 @@
 
 #include <widgets/appearance_controls.h>
 
+#include <lantu_layer_i18n.h>
 #include <bitmaps.h>
 #include <board.h>
 #include <board_design_settings.h>
@@ -1749,31 +1750,29 @@ void APPEARANCE_CONTROLS::rebuildLayers()
                 aSetting->ctl_text->SetToolTip( aSetting->tooltip );
             };
 
-    // technical layers are shown in this order:
-    // Because they are static, wxGetTranslation must be explicitly
-    // called for tooltips.
+    // 按嘉立创 EDA 专业版常用频率排序：丝印 -> 边框层 -> 阻焊 -> 锡膏 -> 占位 -> 装配 -> 辅助/红胶/自定义层
     static const struct {
         PCB_LAYER_ID layerId;
         wxString     tooltip;
     } non_cu_seq[] = {
-        { F_Adhes,          _HKI( "Adhesive on board's front" ) },
-        { B_Adhes,          _HKI( "Adhesive on board's back" ) },
-        { F_Paste,          _HKI( "Solder paste on board's front" ) },
-        { B_Paste,          _HKI( "Solder paste on board's back" ) },
         { F_SilkS,          _HKI( "Silkscreen on board's front" ) },
         { B_SilkS,          _HKI( "Silkscreen on board's back" ) },
+        { Edge_Cuts,        _HKI( "Board's perimeter definition" ) },
         { F_Mask,           _HKI( "Solder mask on board's front" ) },
         { B_Mask,           _HKI( "Solder mask on board's back" ) },
-        { Dwgs_User,        _HKI( "Explanatory drawings" ) },
-        { Cmts_User,        _HKI( "Explanatory comments" ) },
-        { Eco1_User,        _HKI( "User defined meaning" ) },
-        { Eco2_User,        _HKI( "User defined meaning" ) },
-        { Edge_Cuts,        _HKI( "Board's perimeter definition" ) },
-        { Margin,           _HKI( "Board's edge setback outline" ) },
+        { F_Paste,          _HKI( "Solder paste on board's front" ) },
+        { B_Paste,          _HKI( "Solder paste on board's back" ) },
         { F_CrtYd,          _HKI( "Footprint courtyards on board's front" ) },
         { B_CrtYd,          _HKI( "Footprint courtyards on board's back" ) },
         { F_Fab,            _HKI( "Footprint assembly on board's front" ) },
         { B_Fab,            _HKI( "Footprint assembly on board's back" ) },
+        { Margin,           _HKI( "Board's edge setback outline" ) },
+        { Dwgs_User,        _HKI( "Explanatory drawings" ) },
+        { Cmts_User,        _HKI( "Explanatory comments" ) },
+        { Eco1_User,        _HKI( "User defined meaning" ) },
+        { Eco2_User,        _HKI( "User defined meaning" ) },
+        { F_Adhes,          _HKI( "Adhesive on board's front" ) },
+        { B_Adhes,          _HKI( "Adhesive on board's back" ) },
         { User_1,           _HKI( "User defined layer 1" ) },
         { User_2,           _HKI( "User defined layer 2" ) },
         { User_3,           _HKI( "User defined layer 3" ) },
@@ -1783,42 +1782,42 @@ void APPEARANCE_CONTROLS::rebuildLayers()
         { User_7,           _HKI( "User defined layer 7" ) },
         { User_8,           _HKI( "User defined layer 8" ) },
         { User_9,           _HKI( "User defined layer 9" ) },
-        { User_10,           _HKI( "User defined layer 10" ) },
-        { User_11,           _HKI( "User defined layer 11" ) },
-        { User_12,           _HKI( "User defined layer 12" ) },
-        { User_13,           _HKI( "User defined layer 13" ) },
-        { User_14,           _HKI( "User defined layer 14" ) },
-        { User_15,           _HKI( "User defined layer 15" ) },
-        { User_16,           _HKI( "User defined layer 16" ) },
-        { User_17,           _HKI( "User defined layer 17" ) },
-        { User_18,           _HKI( "User defined layer 18" ) },
-        { User_19,           _HKI( "User defined layer 19" ) },
-        { User_20,           _HKI( "User defined layer 20" ) },
-        { User_21,           _HKI( "User defined layer 21" ) },
-        { User_22,           _HKI( "User defined layer 22" ) },
-        { User_23,           _HKI( "User defined layer 23" ) },
-        { User_24,           _HKI( "User defined layer 24" ) },
-        { User_25,           _HKI( "User defined layer 25" ) },
-        { User_26,           _HKI( "User defined layer 26" ) },
-        { User_27,           _HKI( "User defined layer 27" ) },
-        { User_28,           _HKI( "User defined layer 28" ) },
-        { User_29,           _HKI( "User defined layer 29" ) },
-        { User_30,           _HKI( "User defined layer 30" ) },
-        { User_31,           _HKI( "User defined layer 31" ) },
-        { User_32,           _HKI( "User defined layer 32" ) },
-        { User_33,           _HKI( "User defined layer 33" ) },
-        { User_34,           _HKI( "User defined layer 34" ) },
-        { User_35,           _HKI( "User defined layer 35" ) },
-        { User_36,           _HKI( "User defined layer 36" ) },
-        { User_37,           _HKI( "User defined layer 37" ) },
-        { User_38,           _HKI( "User defined layer 38" ) },
-        { User_39,           _HKI( "User defined layer 39" ) },
-        { User_40,           _HKI( "User defined layer 40" ) },
-        { User_41,           _HKI( "User defined layer 41" ) },
-        { User_42,           _HKI( "User defined layer 42" ) },
-        { User_43,           _HKI( "User defined layer 43" ) },
-        { User_44,           _HKI( "User defined layer 44" ) },
-        { User_45,           _HKI( "User defined layer 45" ) },
+        { User_10,          _HKI( "User defined layer 10" ) },
+        { User_11,          _HKI( "User defined layer 11" ) },
+        { User_12,          _HKI( "User defined layer 12" ) },
+        { User_13,          _HKI( "User defined layer 13" ) },
+        { User_14,          _HKI( "User defined layer 14" ) },
+        { User_15,          _HKI( "User defined layer 15" ) },
+        { User_16,          _HKI( "User defined layer 16" ) },
+        { User_17,          _HKI( "User defined layer 17" ) },
+        { User_18,          _HKI( "User defined layer 18" ) },
+        { User_19,          _HKI( "User defined layer 19" ) },
+        { User_20,          _HKI( "User defined layer 20" ) },
+        { User_21,          _HKI( "User defined layer 21" ) },
+        { User_22,          _HKI( "User defined layer 22" ) },
+        { User_23,          _HKI( "User defined layer 23" ) },
+        { User_24,          _HKI( "User defined layer 24" ) },
+        { User_25,          _HKI( "User defined layer 25" ) },
+        { User_26,          _HKI( "User defined layer 26" ) },
+        { User_27,          _HKI( "User defined layer 27" ) },
+        { User_28,          _HKI( "User defined layer 28" ) },
+        { User_29,          _HKI( "User defined layer 29" ) },
+        { User_30,          _HKI( "User defined layer 30" ) },
+        { User_31,          _HKI( "User defined layer 31" ) },
+        { User_32,          _HKI( "User defined layer 32" ) },
+        { User_33,          _HKI( "User defined layer 33" ) },
+        { User_34,          _HKI( "User defined layer 34" ) },
+        { User_35,          _HKI( "User defined layer 35" ) },
+        { User_36,          _HKI( "User defined layer 36" ) },
+        { User_37,          _HKI( "User defined layer 37" ) },
+        { User_38,          _HKI( "User defined layer 38" ) },
+        { User_39,          _HKI( "User defined layer 39" ) },
+        { User_40,          _HKI( "User defined layer 40" ) },
+        { User_41,          _HKI( "User defined layer 41" ) },
+        { User_42,          _HKI( "User defined layer 42" ) },
+        { User_43,          _HKI( "User defined layer 43" ) },
+        { User_44,          _HKI( "User defined layer 44" ) },
+        { User_45,          _HKI( "User defined layer 45" ) },
     };
 
     // There is a spacer added to the end of the list that we need to remove and re-add
@@ -1872,7 +1871,7 @@ void APPEARANCE_CONTROLS::rebuildLayers()
 
         std::unique_ptr<APPEARANCE_SETTING>& setting = *layer_it;
 
-        setting->label = board->GetLayerName( layer );
+        setting->label = LantuTranslateLayerName( board->GetLayerName( layer ) );
         setting->id = layer;
         setting->tooltip = dsc;
 
@@ -1901,20 +1900,23 @@ void APPEARANCE_CONTROLS::rebuildLayers()
 
         std::unique_ptr<APPEARANCE_SETTING>& setting = *layer_it;
 
+        wxString rawLabel;
+
         if( m_isFpEditor )
         {
             wxString canonicalName = LSET::Name( static_cast<PCB_LAYER_ID>( layer ) );
 
             if( cfg->m_DesignSettings.m_UserLayerNames.contains( canonicalName.ToStdString() ) )
-                setting->label = cfg->m_DesignSettings.m_UserLayerNames[canonicalName.ToStdString()];
+                rawLabel = cfg->m_DesignSettings.m_UserLayerNames[canonicalName.ToStdString()];
             else
-                setting->label = board->GetStandardLayerName( layer );
+                rawLabel = board->GetStandardLayerName( layer );
         }
         else
         {
-            setting->label = board->GetLayerName( layer );
+            rawLabel = board->GetLayerName( layer );
         }
 
+        setting->label = LantuTranslateLayerName( rawLabel );
         setting->id = layer;
         // Because non_cu_seq is created static, we must explicitly call wxGetTranslation for
         // texts which are internationalized

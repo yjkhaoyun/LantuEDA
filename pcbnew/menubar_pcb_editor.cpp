@@ -25,6 +25,7 @@
 #include <bitmaps.h>
 #include <file_history.h>
 #include <kiface_base.h>
+#include <layer_ids.h>
 #include <pcb_edit_frame.h>
 #include <pcbnew_id.h>
 #include <pgm_base.h>
@@ -36,7 +37,58 @@
 #include <tools/pcb_selection_tool.h>
 #include <widgets/wx_menubar.h>
 
+#include <unordered_map>
 #include <unordered_set>
+
+
+namespace
+{
+
+// 翻译几何约束子菜单中尚未被旧版 zh_CN.po 覆盖的英文词条，保留原有快捷键后缀
+static void translateMenuItemLabel( wxMenuItem* aItem )
+{
+    if( !aItem )
+        return;
+
+    static const std::unordered_map<wxString, wxString> kConstraintMap = {
+        { wxS( "Parallel" ),                     wxString::FromUTF8( "平行" ) },
+        { wxS( "Perpendicular" ),                wxString::FromUTF8( "垂直" ) },
+        { wxS( "Equal Length" ),                 wxString::FromUTF8( "等长" ) },
+        { wxS( "Collinear" ),                    wxString::FromUTF8( "共线" ) },
+        { wxS( "Angular Dimension" ),            wxString::FromUTF8( "角度约束" ) },
+        { wxS( "Tangent" ),                      wxString::FromUTF8( "相切" ) },
+        { wxS( "Horizontal" ),                   wxString::FromUTF8( "水平" ) },
+        { wxS( "Vertical" ),                     wxString::FromUTF8( "竖直" ) },
+        { wxS( "Fixed Length" ),                 wxString::FromUTF8( "固定长度" ) },
+        { wxS( "Concentric" ),                   wxString::FromUTF8( "同心" ) },
+        { wxS( "Equal Radius" ),                 wxString::FromUTF8( "等半径" ) },
+        { wxS( "Fixed Radius" ),                 wxString::FromUTF8( "固定半径" ) },
+        { wxS( "Arc Angle" ),                    wxString::FromUTF8( "圆弧角度" ) },
+        { wxS( "Coincident..." ),                wxString::FromUTF8( "重合..." ) },
+        { wxS( "Point on Line..." ),             wxString::FromUTF8( "点在线上..." ) },
+        { wxS( "Midpoint..." ),                  wxString::FromUTF8( "中点..." ) },
+        { wxS( "Symmetric..." ),                 wxString::FromUTF8( "对称..." ) },
+        { wxS( "Fix in Place..." ),              wxString::FromUTF8( "固定位置..." ) },
+        { wxS( "Remove Geometric Constraints" ), wxString::FromUTF8( "移除几何约束" ) },
+    };
+
+    wxString fullLabel = aItem->GetItemLabel();
+    wxString textPart  = fullLabel.BeforeFirst( '\t' );
+    wxString accelPart = fullLabel.AfterFirst( '\t' );
+    wxString cleanText = wxMenuItem::GetLabelText( textPart );
+
+    auto it = kConstraintMap.find( cleanText );
+    if( it != kConstraintMap.end() )
+    {
+        wxString newLabel = it->second;
+        if( !accelPart.IsEmpty() )
+            newLabel += wxS( "\t" ) + accelPart;
+
+        aItem->SetItemLabel( newLabel );
+    }
+}
+
+} // namespace
 
 
 void PCB_EDIT_FRAME::doReCreateMenuBar()
@@ -302,13 +354,31 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
     //
     ACTION_MENU* placeMenu = new ACTION_MENU( false, selTool );
 
+    // LantuEDA 一键放置板框入口（点击自动切换到边框层 Edge.Cuts 再绘图，对标嘉立创专业版）
+    constexpr int ID_LANTU_AUTO_ROUTE        = 26950;
+    constexpr int ID_LANTU_PLACE_OUTLINE_RECT = 26951;
+    constexpr int ID_LANTU_PLACE_OUTLINE_POLY = 26952;
+
+    placeMenu->Append( ID_LANTU_PLACE_OUTLINE_RECT,
+                       wxString::FromUTF8( "放置板框 (矩形)" ),
+                       wxString::FromUTF8( "自动切换到边框层 (Edge.Cuts) 并绘制闭合矩形电路板外框" ) );
+    placeMenu->Append( ID_LANTU_PLACE_OUTLINE_POLY,
+                       wxString::FromUTF8( "放置板框 (多边形)" ),
+                       wxString::FromUTF8( "自动切换到边框层 (Edge.Cuts) 并绘制异形多边形电路板外框" ) );
+    placeMenu->AppendSeparator();
+
     placeMenu->Add( PCB_ACTIONS::placeFootprint );
     placeMenu->Add( PCB_ACTIONS::drawVia );
-    placeMenu->Add( PCB_ACTIONS::placeViaStack );
-    placeMenu->Add( PCB_ACTIONS::makeViaStack );
-    placeMenu->Add( PCB_ACTIONS::drawZone );
-    placeMenu->Add( PCB_ACTIONS::drawCopperThievingZone );
-    placeMenu->Add( PCB_ACTIONS::drawRuleArea );
+    placeMenu->Add( PCB_ACTIONS::placeViaStack, ACTION_MENU::NORMAL,
+                    wxString::FromUTF8( "放置微孔叠层" ) );
+    placeMenu->Add( PCB_ACTIONS::makeViaStack, ACTION_MENU::NORMAL,
+                    wxString::FromUTF8( "从选中项创建微孔叠层" ) );
+    placeMenu->Add( PCB_ACTIONS::drawZone, ACTION_MENU::NORMAL,
+                    wxString::FromUTF8( "铺铜区域" ) );
+    placeMenu->Add( PCB_ACTIONS::drawCopperThievingZone, ACTION_MENU::NORMAL,
+                    wxString::FromUTF8( "平衡铺铜区 (盗铜)" ) );
+    placeMenu->Add( PCB_ACTIONS::drawRuleArea, ACTION_MENU::NORMAL,
+                    wxString::FromUTF8( "禁止区 / 规则区域" ) );
 
     ACTION_MENU* muwaveSubmenu = new ACTION_MENU( false, selTool );
     muwaveSubmenu->SetTitle( _( "Draw Microwave Shapes" ) );
@@ -347,26 +417,25 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
     dimensionSubmenu->Add( PCB_ACTIONS::drawLeader );
     placeMenu->Add( dimensionSubmenu );
 
-    // Mirrors the selection tool's Constraints context submenu so the feature is reachable without
-    // right-clicking; an unsuitable selection is reported by the tool via the info bar.  The action
-    // list is shared (PCB_ACTIONS::ConstraintAddActions) so this menu cannot drift from the context
-    // one.  The pane itself is reached from View > Panels, so no toggle is repeated here.
+    // 几何约束子菜单（中文化）
     ACTION_MENU* constraintsSubmenu = new ACTION_MENU( false, selTool );
-    constraintsSubmenu->SetTitle( _( "Geometric Constraints" ) );
+    constraintsSubmenu->SetTitle( wxString::FromUTF8( "几何约束" ) );
     constraintsSubmenu->SetIcon( BITMAPS::measurement );
 
     for( const TOOL_ACTION* action : PCB_ACTIONS::ConstraintAddActions() )
-        constraintsSubmenu->Add( *action );
+        translateMenuItemLabel( constraintsSubmenu->Add( *action ) );
 
     constraintsSubmenu->AppendSeparator();
-    constraintsSubmenu->Add( PCB_ACTIONS::removeConstraints );
+    translateMenuItemLabel( constraintsSubmenu->Add( PCB_ACTIONS::removeConstraints ) );
     placeMenu->Add( constraintsSubmenu );
 
     placeMenu->AppendSeparator();
     placeMenu->Add( PCB_ACTIONS::placeCharacteristics );
     placeMenu->Add( PCB_ACTIONS::placeStackup );
-    placeMenu->Add( PCB_ACTIONS::placeDrillChart );
-    placeMenu->Add( PCB_ACTIONS::placeDrillMap );
+    placeMenu->Add( PCB_ACTIONS::placeDrillChart, ACTION_MENU::NORMAL,
+                    wxString::FromUTF8( "添加钻孔表" ) );
+    placeMenu->Add( PCB_ACTIONS::placeDrillMap, ACTION_MENU::NORMAL,
+                    wxString::FromUTF8( "添加钻孔分布图" ) );
 
     placeMenu->AppendSeparator();
     placeMenu->Add( PCB_ACTIONS::drillOrigin );
@@ -374,7 +443,8 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
     placeMenu->Add( ACTIONS::gridSetOrigin );
     placeMenu->Add( ACTIONS::gridResetOrigin );
     placeMenu->AppendSeparator();
-    placeMenu->Add( PCB_ACTIONS::placeGridItem );
+    placeMenu->Add( PCB_ACTIONS::placeGridItem, ACTION_MENU::NORMAL,
+                    wxString::FromUTF8( "放置网格项" ) );
     placeMenu->AppendSeparator();
     ACTION_MENU* autoplaceSubmenu = new ACTION_MENU( false, selTool );
     autoplaceSubmenu->SetTitle( _( "Auto-Place Footprints" ) );
@@ -384,6 +454,30 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
     autoplaceSubmenu->Add( PCB_ACTIONS::autoplaceSelectedComponents );
 
     placeMenu->Add( autoplaceSubmenu );
+
+    placeMenu->Bind( wxEVT_MENU,
+                     [this]( wxCommandEvent& )
+                     {
+                         CallAfter( [this]()
+                         {
+                             SetActiveLayer( Edge_Cuts );
+                             if( m_toolManager )
+                                 m_toolManager->RunAction( PCB_ACTIONS::drawRectangle );
+                         } );
+                     },
+                     ID_LANTU_PLACE_OUTLINE_RECT );
+
+    placeMenu->Bind( wxEVT_MENU,
+                     [this]( wxCommandEvent& )
+                     {
+                         CallAfter( [this]()
+                         {
+                             SetActiveLayer( Edge_Cuts );
+                             if( m_toolManager )
+                                 m_toolManager->RunAction( PCB_ACTIONS::drawPolygon );
+                         } );
+                     },
+                     ID_LANTU_PLACE_OUTLINE_POLY );
 
     //-- Route Menu ----------------------------------------------------------
     //
@@ -402,7 +496,6 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
 
     // LantuEDA 一键自动布线入口（ID 必须小于 32767，避免 Win32 WM_COMMAND 有符号 16 位溢出）
     routeMenu->AppendSeparator();
-    constexpr int ID_LANTU_AUTO_ROUTE = 26950;
     routeMenu->Append( ID_LANTU_AUTO_ROUTE,
                        wxString::FromUTF8( "一键自动布线...\tCtrl+Shift+R" ),
                        wxString::FromUTF8( "配置布线规则与忽略网络，内置 Freerouting 渐进式自动布线" ) );
@@ -414,9 +507,9 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
                      },
                      ID_LANTU_AUTO_ROUTE );
 
-    static std::unordered_set<const PCB_EDIT_FRAME*> s_lantuAutorouteBoundFrames;
+    static std::unordered_set<const PCB_EDIT_FRAME*> s_lantuMenuBoundFrames;
 
-    if( s_lantuAutorouteBoundFrames.insert( this ).second )
+    if( s_lantuMenuBoundFrames.insert( this ).second )
     {
         Bind( wxEVT_MENU,
               [this]( wxCommandEvent& )
@@ -425,11 +518,35 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
               },
               ID_LANTU_AUTO_ROUTE );
 
+        Bind( wxEVT_MENU,
+              [this]( wxCommandEvent& )
+              {
+                  CallAfter( [this]()
+                  {
+                      SetActiveLayer( Edge_Cuts );
+                      if( m_toolManager )
+                          m_toolManager->RunAction( PCB_ACTIONS::drawRectangle );
+                  } );
+              },
+              ID_LANTU_PLACE_OUTLINE_RECT );
+
+        Bind( wxEVT_MENU,
+              [this]( wxCommandEvent& )
+              {
+                  CallAfter( [this]()
+                  {
+                      SetActiveLayer( Edge_Cuts );
+                      if( m_toolManager )
+                          m_toolManager->RunAction( PCB_ACTIONS::drawPolygon );
+                  } );
+              },
+              ID_LANTU_PLACE_OUTLINE_POLY );
+
         Bind( wxEVT_DESTROY,
               [this]( wxWindowDestroyEvent& aEvt )
               {
                   if( aEvt.GetEventObject() == this )
-                      s_lantuAutorouteBoundFrames.erase( this );
+                      s_lantuMenuBoundFrames.erase( this );
 
                   aEvt.Skip();
               } );
