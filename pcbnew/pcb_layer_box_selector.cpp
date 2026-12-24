@@ -21,6 +21,10 @@
 
 #include "pcb_layer_box_selector.h"
 
+#include <algorithm>
+#include <vector>
+
+#include <lantu_layer_i18n.h>
 #include <board.h>
 #include <layer_ids.h>
 #include <pcb_edit_frame.h>
@@ -62,7 +66,43 @@ void PCB_LAYER_BOX_SELECTOR::Resync()
     LSET activated = getEnabledLayers() & ~m_layerMaskDisable;
     wxString layerstatus;
 
+    // 按嘉立创 EDA 专业版常用频率重排下拉框顺序（与右侧「外观 -> 层」面板保持完全一致）
+    std::vector<PCB_LAYER_ID> orderedLayers;
+    LSET                      added;
+
+    for( PCB_LAYER_ID layerid : show.CuStack() )
+    {
+        orderedLayers.push_back( layerid );
+        added.set( layerid );
+    }
+
+    static constexpr PCB_LAYER_ID kPreferredNonCuOrder[] = {
+        F_SilkS, B_SilkS, Edge_Cuts,
+        F_Mask,  B_Mask,  F_Paste,  B_Paste,
+        F_CrtYd, B_CrtYd, F_Fab,    B_Fab,
+        Margin,  Dwgs_User, Cmts_User, Eco1_User, Eco2_User,
+        F_Adhes, B_Adhes
+    };
+
+    for( PCB_LAYER_ID layerid : kPreferredNonCuOrder )
+    {
+        if( show[layerid] && !added[layerid] )
+        {
+            orderedLayers.push_back( layerid );
+            added.set( layerid );
+        }
+    }
+
     for( PCB_LAYER_ID layerid : show.UIOrder() )
+    {
+        if( !added[layerid] )
+        {
+            orderedLayers.push_back( layerid );
+            added.set( layerid );
+        }
+    }
+
+    for( PCB_LAYER_ID layerid : orderedLayers )
     {
         if( !m_showNotEnabledBrdlayers && !activated[layerid] )
             continue;
@@ -83,7 +123,8 @@ void PCB_LAYER_BOX_SELECTOR::Resync()
             bitmaps.push_back( bmp );
         }
 
-        wxString layername = m_layerPresentation->getLayerName( layerid ) + layerstatus;
+        wxString rawName   = m_layerPresentation->getLayerName( layerid ).Strip( wxString::both );
+        wxString layername = LantuTranslateLayerName( rawName ) + layerstatus;
 
         if( m_layerhotkeys )
         {
@@ -110,7 +151,8 @@ void PCB_LAYER_BOX_SELECTOR::Resync()
     SetMinSize( wxSize( -1, -1 ) );
     wxSize bestSize = GetBestSize();
 
-    bestSize.x = GetBestSize().x + size + 10;
+    // 预留足够宽度，避免「边框层 (板框)」「顶层丝印层」在顶部工具栏显示被截断
+    bestSize.x = std::max( bestSize.x + size + 10, FromDIP( 145 ) );
     SetMinSize( bestSize );
 
     SetSelection( wxNOT_FOUND );

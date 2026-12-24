@@ -50,7 +50,7 @@ PANEL_SELECTION_FILTER_BASE::PANEL_SELECTION_FILTER_BASE( wxWindow* parent, wxWi
 	m_cbGraphics->SetValue(true);
 	gbSizer1->Add( m_cbGraphics, wxGBPosition( 3, 1 ), wxGBSpan( 1, 1 ), wxLEFT|wxRIGHT, 5 );
 
-	m_cbZones = new wxCheckBox( this, wxID_ANY, _("Zones"), wxDefaultPosition, wxDefaultSize, 0 );
+	m_cbZones = new wxCheckBox( this, wxID_ANY, wxString::FromUTF8( "铺铜区" ), wxDefaultPosition, wxDefaultSize, 0 );
 	m_cbZones->SetValue(true);
 	gbSizer1->Add( m_cbZones, wxGBPosition( 4, 0 ), wxGBSpan( 1, 1 ), wxLEFT|wxRIGHT, 5 );
 
@@ -62,7 +62,7 @@ PANEL_SELECTION_FILTER_BASE::PANEL_SELECTION_FILTER_BASE( wxWindow* parent, wxWi
 	m_cbDimensions->SetValue(true);
 	gbSizer1->Add( m_cbDimensions, wxGBPosition( 5, 0 ), wxGBSpan( 1, 1 ), wxLEFT|wxRIGHT, 5 );
 
-	m_cbGridItems = new wxCheckBox( this, wxID_ANY, _("Grid Items"), wxDefaultPosition, wxDefaultSize, 0 );
+	m_cbGridItems = new wxCheckBox( this, wxID_ANY, wxString::FromUTF8( "网格项" ), wxDefaultPosition, wxDefaultSize, 0 );
 	m_cbGridItems->SetValue(true);
 	gbSizer1->Add( m_cbGridItems, wxGBPosition( 5, 1 ), wxGBSpan( 1, 1 ), wxRIGHT|wxLEFT, 5 );
 
