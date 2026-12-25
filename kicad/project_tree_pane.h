@@ -27,6 +27,7 @@
 #define TREEPRJ_FRAME_H
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <future>
 #include <map>
@@ -88,8 +89,9 @@ public:
     void RefreshCloudProjectsAsync();
     bool CreateNewCloudProjectInteractive();
     void OpenCloudProjectByIndex( long aIndex );
-    void SyncCurrentProjectToCloudAsync( bool aSilent, bool aFlushEditors = true );
+    void SyncCurrentProjectToCloudAsync( bool aSilent, bool aFlushEditors = true, bool aFromSave = false );
     void SyncCurrentProjectToCloudBlocking();
+    void ScheduleSaveTriggeredCloudSync( int aDelayMs = 2000 );
     void HighlightActiveCloudProject();
 
 protected:
@@ -122,6 +124,8 @@ private:
     void onCloudListActivated( wxListEvent& aEvent );
     void onCloudListRightClick( wxListEvent& aEvent );
     void onCloudAutoSyncTimer( wxTimerEvent& aEvent );
+    void onCloudSaveDebounceTimer( wxTimerEvent& aEvent );
+    bool isCloudSyncRelevantFile( const wxFileName& aFile ) const;
     void onCloudRenameProject( const LANTU_CLOUD_PROJECT& aProject );
     void onCloudDeleteProject( const LANTU_CLOUD_PROJECT& aProject );
     void onCloudExportZip( const LANTU_CLOUD_PROJECT& aProject );
@@ -192,7 +196,9 @@ private:
     // LantuEDA Cloud Panel & 30-min Auto-Sync
     std::shared_ptr<std::atomic<bool>> m_cloudAlive;
     std::atomic<bool>                  m_cloudSyncInFlight{ false };
+    std::atomic<bool>                  m_cloudSyncPending{ false };
     std::atomic<bool>                  m_cloudFetchInFlight{ false };
+    std::chrono::steady_clock::time_point m_cloudSuppressWatcherUntil{};
     int64_t                            m_cloudLoadedUserId = 0;
     wxBoxSizer*                        m_mainSizer         = nullptr;
     wxPanel*                           m_cloudPanel        = nullptr;
@@ -203,6 +209,7 @@ private:
     wxButton*                          m_btnCloudSync      = nullptr;
     std::vector<LANTU_CLOUD_PROJECT>   m_cloudProjects;
     wxTimer                            m_cloudAutoSyncTimer;
+    wxTimer                            m_cloudSaveDebounceTimer;
 
     DECLARE_EVENT_TABLE()
 };

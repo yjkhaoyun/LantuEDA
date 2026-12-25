@@ -1330,12 +1330,35 @@ public:
 
         const wxEventType evtType = aEvent.GetEventType();
 
-        // 1. 拦截全局 Alt+3 快捷键（兼容大小写、小键盘及中文输入法状态）
+        // 1. 全局快捷键监听（Alt+3 视图跳转 + Ctrl+S 触发静默云端同步）
         if( evtType == wxEVT_CHAR_HOOK )
         {
             const auto& keyEvt  = static_cast<const wxKeyEvent&>( aEvent );
             const int   keyCode = keyEvt.GetKeyCode();
             const int   rawCode = static_cast<int>( keyEvt.GetRawKeyCode() );
+
+            // 监听原理图 / PCB 中的 Ctrl+S（始终放行给原生编辑器正常写盘，随后 2 秒防抖静默同步到云端）
+            const bool isCtrlOnly = keyEvt.ControlDown() && !keyEvt.AltDown() && !keyEvt.ShiftDown();
+            const bool isKeyS     = ( keyCode == 'S' || keyCode == 's' || keyCode == 19
+                                      || rawCode == 'S' || rawCode == 0x53 );
+            if( isCtrlOnly && isKeyS && m_manager->IsProjectActive() )
+            {
+                wxFrame* activeEditor = GetActiveEmbeddedFrame();
+                if( activeEditor
+                    && ( IsFrameMatchingType( activeEditor, FRAME_SCH )
+                         || IsFrameMatchingType( activeEditor, FRAME_PCB_EDITOR )
+                         || IsFrameMatchingType( activeEditor, FRAME_SCH_SYMBOL_EDITOR )
+                         || IsFrameMatchingType( activeEditor, FRAME_FOOTPRINT_EDITOR ) ) )
+                {
+                    m_manager->CallAfter( [this]()
+                    {
+                        if( m_shuttingDown )
+                            return;
+                        if( auto* treePane = dynamic_cast<PROJECT_TREE_PANE*>( m_projectTreePane ) )
+                            treePane->ScheduleSaveTriggeredCloudSync( 2000 );
+                    } );
+                }
+            }
 
             const bool isAltOnly = keyEvt.AltDown() && !keyEvt.ControlDown() && !keyEvt.ShiftDown();
             const bool isKey3    = ( keyCode == '3' || keyCode == WXK_NUMPAD3 || rawCode == '3' || rawCode == 0x63 );
@@ -1600,6 +1623,23 @@ private:
             return;
 
         wxString lower = aMenuLabel.Lower();
+
+        // 点击顶部菜单栏的「保存 / 全部保存 / Save」时也安排静默云端同步
+        if( m_manager->IsProjectActive()
+            && ( aMenuLabel.Contains( wxString::FromUTF8( "保存" ) ) || lower.Contains( wxS( "save" ) ) )
+            && !aMenuLabel.Contains( wxString::FromUTF8( "另存" ) )
+            && !aMenuLabel.Contains( wxString::FromUTF8( "副本" ) )
+            && !lower.Contains( wxS( "save as" ) )
+            && !lower.Contains( wxS( "save copy" ) ) )
+        {
+            m_manager->CallAfter( [this]()
+            {
+                if( m_shuttingDown )
+                    return;
+                if( auto* treePane = dynamic_cast<PROJECT_TREE_PANE*>( m_projectTreePane ) )
+                    treePane->ScheduleSaveTriggeredCloudSync( 2000 );
+            } );
+        }
 
         if( ( aMenuLabel.Contains( wxS( "3D" ) ) )
             && !lower.Contains( wxS( "export" ) )

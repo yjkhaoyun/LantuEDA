@@ -408,11 +408,13 @@ PROJECT_TREE_PANE::PROJECT_TREE_PANE( KICAD_MANAGER_FRAME* parent ) :
     m_gitStatusTimer.SetOwner( this );
     m_gitFeedbackTimer.SetOwner( this );
     m_cloudAutoSyncTimer.SetOwner( this );
+    m_cloudSaveDebounceTimer.SetOwner( this );
 
     Bind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitSyncTimer ), this, m_gitSyncTimer.GetId() );
     Bind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitStatusTimer ), this, m_gitStatusTimer.GetId() );
     Bind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitFeedbackTimer ), this, m_gitFeedbackTimer.GetId() );
     Bind( wxEVT_TIMER, &PROJECT_TREE_PANE::onCloudAutoSyncTimer, this, m_cloudAutoSyncTimer.GetId() );
+    Bind( wxEVT_TIMER, &PROJECT_TREE_PANE::onCloudSaveDebounceTimer, this, m_cloudSaveDebounceTimer.GetId() );
 
     /*
      * Filtering is now inverted: the filters are actually used to _enable_ support
@@ -463,6 +465,7 @@ PROJECT_TREE_PANE::~PROJECT_TREE_PANE()
 {
     m_cloudAlive->store( false );
     m_cloudAutoSyncTimer.Stop();
+    m_cloudSaveDebounceTimer.Stop();
 
     Unbind( wxEVT_FSWATCHER,
             wxFileSystemWatcherEventHandler( PROJECT_TREE_PANE::onFileSystemEvent ), this );
@@ -478,6 +481,7 @@ PROJECT_TREE_PANE::~PROJECT_TREE_PANE()
     Unbind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitFeedbackTimer ), this,
             m_gitFeedbackTimer.GetId() );
     Unbind( wxEVT_TIMER, &PROJECT_TREE_PANE::onCloudAutoSyncTimer, this, m_cloudAutoSyncTimer.GetId() );
+    Unbind( wxEVT_TIMER, &PROJECT_TREE_PANE::onCloudSaveDebounceTimer, this, m_cloudSaveDebounceTimer.GetId() );
 
     shutdownFileWatcher();
 
@@ -531,7 +535,7 @@ void PROJECT_TREE_PANE::initCloudPanel()
     m_cloudList->InsertColumn( 1, wxString::FromUTF8( "版本" ), wxLIST_FORMAT_RIGHT, FromDIP( 44 ) );
 
     m_cloudStatusLabel = new wxStaticText( m_cloudPanel, wxID_ANY,
-                                           wxString::FromUTF8( "每 30 分钟自动同步至云端" ) );
+                                           wxString::FromUTF8( "Ctrl+S 自动同步 · 每 30 分钟兜底备份" ) );
     m_cloudStatusLabel->SetForegroundColour( wxColour( 100, 116, 139 ) );
     wxFont smallFont = m_cloudStatusLabel->GetFont();
     smallFont.SetPointSize( std::max( 7, smallFont.GetPointSize() - 1 ) );
@@ -630,7 +634,7 @@ void PROJECT_TREE_PANE::RefreshCloudProjectsAsync()
             populateCloudListUi();
 
             setCloudStatusText( wxString::Format(
-                    wxString::FromUTF8( "共 %zu 个云端项目 · 30 分钟自动同步" ),
+                    wxString::FromUTF8( "共 %zu 个云端项目 · 保存自动同步" ),
                     m_cloudProjects.size() ) );
         } );
     } ).detach();
@@ -834,6 +838,7 @@ void PROJECT_TREE_PANE::OpenCloudProjectByIndex( long aIndex )
     if( needsInitStubs )
         m_Parent->CreateNewProject( proFile, true );
 
+    m_cloudSuppressWatcherUntil = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
     if( m_Parent->LoadProject( proFile ) )
     {
         HighlightActiveCloudProject();
@@ -1040,16 +1045,84 @@ void PROJECT_TREE_PANE::flushOpenEditorsToDisk()
 }
 
 
+bool PROJECT_TREE_PANE::isCloudSyncRelevantFile( const wxFileName& aFile ) const
+{
+    wxString fullPath = aFile.GetFullPath();
+    if( fullPath.IsEmpty() )
+        return false;
+
+    wxString lowerPath = fullPath.Lower();
+    if( lowerPath.Contains( wxS( ".history" ) )
+        || lowerPath.Contains( wxS( "-backups" ) )
+        || lowerPath.Contains( wxS( "\\.git\\" ) )
+        || lowerPath.Contains( wxS( "/.git/" ) ) )
+    {
+        return false;
+    }
+
+    wxString fullName = aFile.GetFullName().Lower();
+    if( fullName.IsEmpty()
+        || fullName == wxS( ".lantu_cloud.json" )
+        || fullName == wxS( "fp-info-cache" )
+        || fullName.StartsWith( wxS( "~" ) )
+        || fullName.StartsWith( wxS( "_autosave-" ) ) )
+    {
+        return false;
+    }
+
+    wxString ext = aFile.GetExt().Lower();
+    if( ext == wxS( "lck" ) || ext == wxS( "bak" ) || ext == wxS( "kicad_prl" ) || ext == wxS( "tmp" ) )
+        return false;
+
+    return ext == wxS( "kicad_sch" )
+           || ext == wxS( "sch" )
+           || ext == wxS( "kicad_pcb" )
+           || ext == wxS( "brd" )
+           || ext == wxS( "kicad_pro" )
+           || ext == wxS( "pro" )
+           || ext == wxS( "kicad_dru" )
+           || ext == wxS( "kicad_wks" )
+           || ext == wxS( "kicad_sym" )
+           || ext == wxS( "kicad_mod" )
+           || ext == wxS( "kicad_jobset" );
+}
+
+
+void PROJECT_TREE_PANE::ScheduleSaveTriggeredCloudSync( int aDelayMs )
+{
+    if( !LANTU_AUTH_MANAGER::Instance().IsLoggedIn() || !m_Parent || !m_Parent->IsProjectActive() )
+        return;
+
+    wxString               projDir = wxPathOnly( m_Parent->GetProjectFileName() );
+    LANTU_CLOUD_LOCAL_META meta;
+    if( !LANTU_CLOUD_MANAGER::Instance().ReadProjectMeta( projDir, meta ) || !meta.IsValid() )
+        return;
+
+    // 防抖重置：合并单次 Ctrl+S 触发的多次磁盘落盘事件
+    m_cloudSaveDebounceTimer.Start( std::max( 500, aDelayMs ), wxTIMER_ONE_SHOT );
+}
+
+
+void PROJECT_TREE_PANE::onCloudSaveDebounceTimer( wxTimerEvent& )
+{
+    if( !LANTU_AUTH_MANAGER::Instance().IsLoggedIn() || !m_Parent || !m_Parent->IsProjectActive() )
+        return;
+
+    // Ctrl+S / 菜单保存已由编辑器自行写盘，此处不再强刷其他未保存标签，直接静默打包比对并上传
+    SyncCurrentProjectToCloudAsync( true, false, true );
+}
+
+
 void PROJECT_TREE_PANE::onCloudAutoSyncTimer( wxTimerEvent& )
 {
     if( !LANTU_AUTH_MANAGER::Instance().IsLoggedIn() || !m_Parent || !m_Parent->IsProjectActive() )
         return;
 
-    SyncCurrentProjectToCloudAsync( true, true );
+    SyncCurrentProjectToCloudAsync( true, true, false );
 }
 
 
-void PROJECT_TREE_PANE::SyncCurrentProjectToCloudAsync( bool aSilent, bool aFlushEditors )
+void PROJECT_TREE_PANE::SyncCurrentProjectToCloudAsync( bool aSilent, bool aFlushEditors, bool aFromSave )
 {
     if( !LANTU_AUTH_MANAGER::Instance().IsLoggedIn() || !m_Parent || !m_Parent->IsProjectActive() )
     {
@@ -1075,21 +1148,28 @@ void PROJECT_TREE_PANE::SyncCurrentProjectToCloudAsync( bool aSilent, bool aFlus
     bool expected = false;
     if( !m_cloudSyncInFlight.compare_exchange_strong( expected, true ) )
     {
+        // 上一轮上传尚未结束时再次触发保存：记下补同步标记，待当前上传完成后自动补传最新版本
+        m_cloudSyncPending.store( true );
         if( !aSilent )
-            setCloudStatusText( wxString::FromUTF8( "正在同步中，请稍候..." ) );
+            setCloudStatusText( wxString::FromUTF8( "正在同步中，稍后将自动同步最新保存..." ) );
         return;
     }
+
+    m_cloudSyncPending.store( false );
 
     if( aFlushEditors )
         flushOpenEditorsToDisk();
 
-    setCloudStatusText( wxString::Format( wxString::FromUTF8( "正在同步「%s」到云端..." ), meta.projectName ) );
+    setCloudStatusText( wxString::Format(
+            aFromSave ? wxString::FromUTF8( "检测到保存，正在静默同步「%s」..." )
+                      : wxString::FromUTF8( "正在同步「%s」到云端..." ),
+            meta.projectName ) );
 
     auto     alive    = m_cloudAlive;
     wxString uuid     = meta.projectUuid;
     wxString projName = meta.projectName;
 
-    std::thread( [this, alive, projDir, uuid, projName, aSilent]()
+    std::thread( [this, alive, projDir, uuid, projName, aSilent, aFromSave]()
     {
         bool     skipped    = false;
         int      newVersion = 0;
@@ -1100,7 +1180,7 @@ void PROJECT_TREE_PANE::SyncCurrentProjectToCloudAsync( bool aSilent, bool aFlus
         if( !wxTheApp )
             return;
 
-        wxTheApp->CallAfter( [this, alive, uuid, projName, aSilent, ok, skipped, newVersion, err]()
+        wxTheApp->CallAfter( [this, alive, uuid, projName, aSilent, aFromSave, ok, skipped, newVersion, err]()
         {
             if( !alive->load() )
                 return;
@@ -1115,39 +1195,52 @@ void PROJECT_TREE_PANE::SyncCurrentProjectToCloudAsync( bool aSilent, bool aFlus
                 setCloudStatusText( failMsg );
                 if( !aSilent )
                     DisplayErrorMessage( m_Parent, wxString::FromUTF8( "同步至阿里云 OSS 失败" ), err );
-                return;
-            }
-
-            if( newVersion > 0 )
-            {
-                for( LANTU_CLOUD_PROJECT& p : m_cloudProjects )
-                {
-                    if( p.projectUuid == uuid )
-                    {
-                        p.version      = newVersion;
-                        p.hasCloudFile = true;
-                        break;
-                    }
-                }
-                populateCloudListUi();
-            }
-
-            wxString msg;
-            if( skipped )
-            {
-                msg = wxString::Format( wxString::FromUTF8( "云端已是最新 (%s · v%d)" ), nowStr, newVersion );
             }
             else
             {
-                msg = wxString::Format(
-                        aSilent ? wxString::FromUTF8( "已于 %s 自动保存至云端 (v%d)" )
-                                : wxString::FromUTF8( "已于 %s 手动同步至云端 (v%d)" ),
-                        nowStr, newVersion );
+                // 仅原地更新对应行的版本号单元格，避免重建列表闪烁或干扰编辑器输入焦点
+                if( newVersion > 0 && m_cloudList )
+                {
+                    for( size_t i = 0; i < m_cloudProjects.size(); ++i )
+                    {
+                        if( m_cloudProjects[i].projectUuid == uuid )
+                        {
+                            m_cloudProjects[i].version      = newVersion;
+                            m_cloudProjects[i].hasCloudFile = true;
+                            long idx = static_cast<long>( i );
+                            if( idx < m_cloudList->GetItemCount() )
+                                m_cloudList->SetItem( idx, 1, wxString::Format( wxS( "v%d" ), newVersion ) );
+                            break;
+                        }
+                    }
+                }
+
+                wxString msg;
+                if( skipped )
+                {
+                    msg = wxString::Format( wxString::FromUTF8( "云端已是最新 (%s · v%d)" ), nowStr, newVersion );
+                }
+                else if( aFromSave )
+                {
+                    msg = wxString::Format( wxString::FromUTF8( "已于 %s 随保存静默同步至云端 (v%d)" ),
+                                            nowStr, newVersion );
+                }
+                else
+                {
+                    msg = wxString::Format(
+                            aSilent ? wxString::FromUTF8( "已于 %s 自动保存至云端 (v%d)" )
+                                    : wxString::FromUTF8( "已于 %s 手动同步至云端 (v%d)" ),
+                            nowStr, newVersion );
+                }
+
+                setCloudStatusText( msg );
+                if( m_Parent )
+                    m_Parent->SetStatusText( msg, 0 );
             }
 
-            setCloudStatusText( msg );
-            if( m_Parent )
-                m_Parent->SetStatusText( msg, 0 );
+            // 如果上传期间用户又进行了新的保存，延迟 1 秒自动补同步一次
+            if( m_cloudSyncPending.exchange( false ) )
+                ScheduleSaveTriggeredCloudSync( 1000 );
         } );
     } ).detach();
 }
@@ -1155,6 +1248,9 @@ void PROJECT_TREE_PANE::SyncCurrentProjectToCloudAsync( bool aSilent, bool aFlus
 
 void PROJECT_TREE_PANE::SyncCurrentProjectToCloudBlocking()
 {
+    m_cloudSaveDebounceTimer.Stop();
+    m_cloudSyncPending.store( false );
+
     if( !LANTU_AUTH_MANAGER::Instance().IsLoggedIn() || !m_Parent || !m_Parent->IsProjectActive() )
         return;
 
@@ -1729,6 +1825,7 @@ void PROJECT_TREE_PANE::ReCreateTreePrj()
                 wxLogTrace( traceGit, "PROJECT_TREE_PANE::ReCreateTreePrj: starting timers" );
                 m_gitSyncTimer.Start( 100, wxTIMER_ONE_SHOT );
                 m_gitStatusTimer.Start( 500, wxTIMER_ONE_SHOT );
+                m_cloudSuppressWatcherUntil = std::chrono::steady_clock::now() + std::chrono::seconds( 2 );
                 HighlightActiveCloudProject();
             } );
 }
@@ -2342,6 +2439,17 @@ void PROJECT_TREE_PANE::onFileSystemEvent( wxFileSystemWatcherEvent& event )
     if( pathModified.GetFullPath().Contains( wxS( ".history" ) ) )
         return;
 
+    // LantuEDA 保存触发自动静默同步：捕获原理图/PCB/工程文件的磁盘修改、新建或原子重命名
+    if( std::chrono::steady_clock::now() >= m_cloudSuppressWatcherUntil )
+    {
+        bool relevantSave = isCloudSyncRelevantFile( pathModified );
+        if( !relevantSave && event.GetChangeType() == wxFSW_EVENT_RENAME )
+            relevantSave = isCloudSyncRelevantFile( event.GetNewPath() );
+
+        if( relevantSave )
+            ScheduleSaveTriggeredCloudSync( 2000 );
+    }
+
     wxString subdir = pathModified.GetPath();
     wxString fn = pathModified.GetFullPath();
 
@@ -2635,6 +2743,9 @@ void PROJECT_TREE_PANE::FileWatcherReset()
 
 void PROJECT_TREE_PANE::EmptyTreePrj()
 {
+    m_cloudSaveDebounceTimer.Stop();
+    m_cloudSyncPending.store( false );
+
     // Make sure we don't try to inspect the tree after we've deleted its items.
     shutdownFileWatcher();
 
