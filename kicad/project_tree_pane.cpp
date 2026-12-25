@@ -19,8 +19,22 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <chrono>
 #include <stack>
+#include <thread>
 #include <git/git_backend.h>
+
+#include <wx/app.h>
+#include <wx/button.h>
+#include <wx/choice.h>
+#include <wx/dialog.h>
+#include <wx/filedlg.h>
+#include <wx/listctrl.h>
+#include <wx/panel.h>
+#include <wx/sizer.h>
+#include <wx/stattext.h>
+#include <wx/textctrl.h>
+#include <wx/utils.h>
 
 #include <wx/regex.h>
 #include <wx/richmsgdlg.h>
@@ -81,6 +95,8 @@
 
 #include <dialogs/git/dialog_git_repository.h>
 
+#include "lantu_auth_manager.h"
+#include "lantu_cloud_manager.h"
 #include "project_tree_item.h"
 #include "project_tree.h"
 #include "pgm_kicad.h"
@@ -194,6 +210,141 @@ enum project_tree_ids
 };
 
 
+
+namespace
+{
+
+constexpr int ID_CLOUD_MENU_OPEN     = 26960;
+constexpr int ID_CLOUD_MENU_SYNC_NOW = 26961;
+constexpr int ID_CLOUD_MENU_EXPORT   = 26962;
+constexpr int ID_CLOUD_MENU_RENAME   = 26963;
+constexpr int ID_CLOUD_MENU_DELETE   = 26964;
+
+/**
+ * 免选目录「新建云端项目」弹窗（对标嘉立创 EDA 专业版）
+ */
+class LANTU_NEW_CLOUD_PROJECT_DIALOG : public wxDialog
+{
+public:
+    explicit LANTU_NEW_CLOUD_PROJECT_DIALOG( wxWindow* aParent ) :
+            wxDialog( aParent, wxID_ANY,
+                      wxString::FromUTF8( "新建云端项目 — LantuEDA" ),
+                      wxDefaultPosition, wxDefaultSize,
+                      wxDEFAULT_DIALOG_STYLE )
+    {
+        SetBackgroundColour( wxColour( 255, 255, 255 ) );
+
+        wxBoxSizer* rootSizer = new wxBoxSizer( wxVERTICAL );
+        wxBoxSizer* formSizer = new wxBoxSizer( wxVERTICAL );
+
+        wxStaticText* titleLbl = new wxStaticText(
+                this, wxID_ANY, wxString::FromUTF8( "新建云端 PCB 工程" ) );
+        wxFont titleFont = titleLbl->GetFont();
+        titleFont.SetPointSize( 12 );
+        titleFont.SetWeight( wxFONTWEIGHT_BOLD );
+        titleLbl->SetFont( titleFont );
+        titleLbl->SetForegroundColour( wxColour( 22, 119, 255 ) );
+
+        wxStaticText* nameLbl = new wxStaticText( this, wxID_ANY, wxString::FromUTF8( "项目名称 *" ) );
+        m_nameInput = new wxTextCtrl( this, wxID_ANY, wxEmptyString,
+                                      wxDefaultPosition, FromDIP( wxSize( 340, 30 ) ),
+                                      wxTE_PROCESS_ENTER );
+        m_nameInput->SetHint( wxString::FromUTF8( "例如：ESP32-S3-主板（无需选择目录）" ) );
+        m_nameInput->SetMaxLength( 80 );
+
+        wxStaticText* layerLbl = new wxStaticText( this, wxID_ANY, wxString::FromUTF8( "默认铜层数" ) );
+        wxArrayString layerChoices;
+        layerChoices.Add( wxString::FromUTF8( "2 层板" ) );
+        layerChoices.Add( wxString::FromUTF8( "4 层板" ) );
+        layerChoices.Add( wxString::FromUTF8( "6 层板" ) );
+        layerChoices.Add( wxString::FromUTF8( "8 层板" ) );
+        m_layerChoice = new wxChoice( this, wxID_ANY, wxDefaultPosition, FromDIP( wxSize( 140, 28 ) ), layerChoices );
+        m_layerChoice->SetSelection( 0 );
+
+        wxStaticText* descLbl = new wxStaticText( this, wxID_ANY, wxString::FromUTF8( "项目备注（可选）" ) );
+        m_descInput = new wxTextCtrl( this, wxID_ANY, wxEmptyString,
+                                      wxDefaultPosition, FromDIP( wxSize( 340, 30 ) ) );
+        m_descInput->SetHint( wxString::FromUTF8( "填写功能说明或版本号备注" ) );
+        m_descInput->SetMaxLength( 200 );
+
+        wxStaticText* hintLbl = new wxStaticText(
+                this, wxID_ANY,
+                wxString::FromUTF8( "项目将自动保存在蓝兔云端并每 30 分钟自动同步，换电脑登录即可双击继续开发。\n"
+                                    "如需导出本地文件，请使用「文件 → 归档工程」或「另存为」。" ) );
+        hintLbl->SetForegroundColour( wxColour( 100, 116, 139 ) );
+        hintLbl->Wrap( FromDIP( 340 ) );
+
+        m_errorLbl = new wxStaticText( this, wxID_ANY, wxEmptyString );
+        m_errorLbl->SetForegroundColour( wxColour( 220, 38, 38 ) );
+        m_errorLbl->Wrap( FromDIP( 340 ) );
+
+        wxBoxSizer* btnRow    = new wxBoxSizer( wxHORIZONTAL );
+        wxButton*   btnCancel = new wxButton( this, wxID_CANCEL, wxString::FromUTF8( "取消" ),
+                                              wxDefaultPosition, FromDIP( wxSize( 88, 32 ) ) );
+        wxButton*   btnOk     = new wxButton( this, wxID_OK, wxString::FromUTF8( "创建并打开" ),
+                                              wxDefaultPosition, FromDIP( wxSize( 116, 32 ) ) );
+        btnOk->SetBackgroundColour( wxColour( 22, 119, 255 ) );
+        btnOk->SetForegroundColour( *wxWHITE );
+        btnOk->SetDefault();
+
+        btnRow->AddStretchSpacer( 1 );
+        btnRow->Add( btnCancel, 0, wxRIGHT, FromDIP( 8 ) );
+        btnRow->Add( btnOk, 0 );
+
+        formSizer->Add( titleLbl, 0, wxBOTTOM, FromDIP( 12 ) );
+        formSizer->Add( nameLbl, 0, wxBOTTOM, FromDIP( 4 ) );
+        formSizer->Add( m_nameInput, 0, wxEXPAND | wxBOTTOM, FromDIP( 12 ) );
+        formSizer->Add( layerLbl, 0, wxBOTTOM, FromDIP( 4 ) );
+        formSizer->Add( m_layerChoice, 0, wxBOTTOM, FromDIP( 12 ) );
+        formSizer->Add( descLbl, 0, wxBOTTOM, FromDIP( 4 ) );
+        formSizer->Add( m_descInput, 0, wxEXPAND | wxBOTTOM, FromDIP( 12 ) );
+        formSizer->Add( hintLbl, 0, wxEXPAND | wxBOTTOM, FromDIP( 8 ) );
+        formSizer->Add( m_errorLbl, 0, wxEXPAND | wxBOTTOM, FromDIP( 12 ) );
+        formSizer->Add( btnRow, 0, wxEXPAND );
+
+        rootSizer->Add( formSizer, 1, wxEXPAND | wxALL, FromDIP( 18 ) );
+        SetSizerAndFit( rootSizer );
+        CentreOnParent();
+
+        auto validateAndAccept = [this]( wxCommandEvent& )
+        {
+            wxString err;
+            if( !LANTU_CLOUD_MANAGER::ValidateProjectName( m_nameInput->GetValue(), err ) )
+            {
+                m_errorLbl->SetLabel( err );
+                Layout();
+                m_nameInput->SetFocus();
+                return;
+            }
+            EndModal( wxID_OK );
+        };
+
+        btnOk->Bind( wxEVT_BUTTON, validateAndAccept );
+        m_nameInput->Bind( wxEVT_TEXT_ENTER, validateAndAccept );
+        m_nameInput->SetFocus();
+    }
+
+    wxString GetProjectName() const { return m_nameInput->GetValue().Strip( wxString::both ); }
+    wxString GetDescription() const { return m_descInput->GetValue().Strip( wxString::both ); }
+
+    int GetLayers() const
+    {
+        static constexpr int kLayerMap[] = { 2, 4, 6, 8 };
+        int                  sel         = m_layerChoice->GetSelection();
+        if( sel >= 0 && sel < 4 )
+            return kLayerMap[sel];
+        return 2;
+    }
+
+private:
+    wxTextCtrl*   m_nameInput   = nullptr;
+    wxTextCtrl*   m_descInput   = nullptr;
+    wxChoice*     m_layerChoice = nullptr;
+    wxStaticText* m_errorLbl    = nullptr;
+};
+
+} // namespace
+
 BEGIN_EVENT_TABLE( PROJECT_TREE_PANE, wxSashLayoutWindow )
     EVT_TREE_ITEM_ACTIVATED( ID_PROJECT_TREE, PROJECT_TREE_PANE::onSelect )
     EVT_TREE_ITEM_EXPANDED( ID_PROJECT_TREE, PROJECT_TREE_PANE::onExpand )
@@ -233,7 +384,8 @@ END_EVENT_TABLE()
 wxDECLARE_EVENT( UPDATE_ICONS, wxCommandEvent );
 
 PROJECT_TREE_PANE::PROJECT_TREE_PANE( KICAD_MANAGER_FRAME* parent ) :
-        wxSashLayoutWindow( parent, ID_LEFT_FRAME, wxDefaultPosition, wxDefaultSize, wxNO_BORDER | wxTAB_TRAVERSAL )
+        wxSashLayoutWindow( parent, ID_LEFT_FRAME, wxDefaultPosition, wxDefaultSize, wxNO_BORDER | wxTAB_TRAVERSAL ),
+        m_cloudAlive( std::make_shared<std::atomic<bool>>( true ) )
 {
     m_Parent = parent;
     m_TreeProject = nullptr;
@@ -250,12 +402,18 @@ PROJECT_TREE_PANE::PROJECT_TREE_PANE( KICAD_MANAGER_FRAME* parent ) :
     Bind( wxEVT_SYS_COLOUR_CHANGED,
           wxSysColourChangedEventHandler( PROJECT_TREE_PANE::onThemeChanged ), this );
 
+    Bind( wxEVT_SIZE, &PROJECT_TREE_PANE::onPaneSize, this );
+
     m_gitSyncTimer.SetOwner( this );
     m_gitStatusTimer.SetOwner( this );
     m_gitFeedbackTimer.SetOwner( this );
+    m_cloudAutoSyncTimer.SetOwner( this );
+
     Bind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitSyncTimer ), this, m_gitSyncTimer.GetId() );
     Bind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitStatusTimer ), this, m_gitStatusTimer.GetId() );
     Bind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitFeedbackTimer ), this, m_gitFeedbackTimer.GetId() );
+    Bind( wxEVT_TIMER, &PROJECT_TREE_PANE::onCloudAutoSyncTimer, this, m_cloudAutoSyncTimer.GetId() );
+
     /*
      * Filtering is now inverted: the filters are actually used to _enable_ support
      * for a given file type.
@@ -265,16 +423,52 @@ PROJECT_TREE_PANE::PROJECT_TREE_PANE( KICAD_MANAGER_FRAME* parent ) :
 
     m_filters.emplace_back( wxT( "^no KiCad files found" ) );
 
+    // 构建上下分栏：上方「云端项目」，下方「当前工程文件」
+    m_mainSizer = new wxBoxSizer( wxVERTICAL );
+    initCloudPanel();
+
+    wxPanel* currPrjHeader = new wxPanel( this );
+    currPrjHeader->SetBackgroundColour( wxColour( 241, 245, 249 ) );
+    wxBoxSizer*   hdrSizer   = new wxBoxSizer( wxHORIZONTAL );
+    wxStaticText* currPrjLbl = new wxStaticText( currPrjHeader, wxID_ANY, wxString::FromUTF8( "当前工程文件" ) );
+    wxFont        hdrFont    = currPrjLbl->GetFont();
+    hdrFont.SetWeight( wxFONTWEIGHT_BOLD );
+    currPrjLbl->SetFont( hdrFont );
+    currPrjLbl->SetForegroundColour( wxColour( 51, 65, 85 ) );
+    hdrSizer->Add( currPrjLbl, 1, wxALIGN_CENTER_VERTICAL | wxLEFT | wxTOP | wxBOTTOM, FromDIP( 5 ) );
+    currPrjHeader->SetSizer( hdrSizer );
+
+    m_TreeProject = new PROJECT_TREE( this );
+
+    m_mainSizer->Add( m_cloudPanel, 4, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 1 );
+    m_mainSizer->Add( currPrjHeader, 0, wxEXPAND | wxLEFT | wxRIGHT, 1 );
+    m_mainSizer->Add( m_TreeProject, 5, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 1 );
+    SetSizer( m_mainSizer );
+
     ReCreateTreePrj();
+
+    // 启动每 30 分钟自动静默同步定时器（可通过环境变量 LANTU_AUTOSYNC_MINUTES 调整测试间隔）
+    m_cloudAutoSyncTimer.Start( LANTU_CLOUD_MANAGER::GetAutoSyncIntervalMs() );
+
+    CallAfter( [this]()
+    {
+        Layout();
+        updateCloudListColumns();
+        RefreshCloudProjectsAsync();
+    } );
 }
 
 
 PROJECT_TREE_PANE::~PROJECT_TREE_PANE()
 {
+    m_cloudAlive->store( false );
+    m_cloudAutoSyncTimer.Stop();
+
     Unbind( wxEVT_FSWATCHER,
             wxFileSystemWatcherEventHandler( PROJECT_TREE_PANE::onFileSystemEvent ), this );
     Unbind( wxEVT_SYS_COLOUR_CHANGED,
             wxSysColourChangedEventHandler( PROJECT_TREE_PANE::onThemeChanged ), this );
+    Unbind( wxEVT_SIZE, &PROJECT_TREE_PANE::onPaneSize, this );
 
     m_gitSyncTimer.Stop();
     m_gitStatusTimer.Stop();
@@ -283,6 +477,8 @@ PROJECT_TREE_PANE::~PROJECT_TREE_PANE()
     Unbind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitStatusTimer ), this, m_gitStatusTimer.GetId() );
     Unbind( wxEVT_TIMER, wxTimerEventHandler( PROJECT_TREE_PANE::onGitFeedbackTimer ), this,
             m_gitFeedbackTimer.GetId() );
+    Unbind( wxEVT_TIMER, &PROJECT_TREE_PANE::onCloudAutoSyncTimer, this, m_cloudAutoSyncTimer.GetId() );
+
     shutdownFileWatcher();
 
     if( m_gitSyncTask.valid() )
@@ -290,6 +486,744 @@ PROJECT_TREE_PANE::~PROJECT_TREE_PANE()
 
     if( m_gitStatusIconTask.valid() )
         m_gitStatusIconTask.wait();
+}
+
+
+// ============================================================================
+// LantuEDA 云端项目面板、免选目录新建、双击下载打开与 30 分钟自动同步
+// ============================================================================
+
+void PROJECT_TREE_PANE::initCloudPanel()
+{
+    m_cloudPanel = new wxPanel( this );
+    m_cloudPanel->SetBackgroundColour( wxColour( 248, 250, 252 ) );
+    m_cloudPanel->SetMinSize( FromDIP( wxSize( 150, 160 ) ) );
+
+    wxBoxSizer* panelSizer = new wxBoxSizer( wxVERTICAL );
+    wxBoxSizer* topBar     = new wxBoxSizer( wxHORIZONTAL );
+
+    wxStaticText* titleLbl = new wxStaticText( m_cloudPanel, wxID_ANY, wxString::FromUTF8( "云端项目" ) );
+    wxFont        titleFont = titleLbl->GetFont();
+    titleFont.SetWeight( wxFONTWEIGHT_BOLD );
+    titleLbl->SetFont( titleFont );
+    titleLbl->SetForegroundColour( wxColour( 22, 119, 255 ) );
+
+    m_btnCloudNew = new wxButton( m_cloudPanel, wxID_ANY, wxString::FromUTF8( "+新建" ),
+                                  wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT );
+    m_btnCloudNew->SetToolTip( wxString::FromUTF8( "新建云端项目（无需选择目录，自动同步云端）" ) );
+
+    m_btnCloudSync = new wxButton( m_cloudPanel, wxID_ANY, wxString::FromUTF8( "同步" ),
+                                   wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT );
+    m_btnCloudSync->SetToolTip( wxString::FromUTF8( "立即将当前打开的工程同步至阿里云端" ) );
+
+    m_btnCloudRefresh = new wxButton( m_cloudPanel, wxID_ANY, wxString::FromUTF8( "刷新" ),
+                                      wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT );
+    m_btnCloudRefresh->SetToolTip( wxString::FromUTF8( "从云端重新拉取项目列表" ) );
+
+    topBar->Add( titleLbl, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP( 6 ) );
+    topBar->Add( m_btnCloudNew, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP( 2 ) );
+    topBar->Add( m_btnCloudSync, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP( 2 ) );
+    topBar->Add( m_btnCloudRefresh, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP( 4 ) );
+
+    m_cloudList = new wxListCtrl( m_cloudPanel, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                  wxLC_REPORT | wxLC_SINGLE_SEL | wxBORDER_NONE );
+    m_cloudList->InsertColumn( 0, wxString::FromUTF8( "项目名称 (双击打开)" ), wxLIST_FORMAT_LEFT, FromDIP( 130 ) );
+    m_cloudList->InsertColumn( 1, wxString::FromUTF8( "版本" ), wxLIST_FORMAT_RIGHT, FromDIP( 44 ) );
+
+    m_cloudStatusLabel = new wxStaticText( m_cloudPanel, wxID_ANY,
+                                           wxString::FromUTF8( "每 30 分钟自动同步至云端" ) );
+    m_cloudStatusLabel->SetForegroundColour( wxColour( 100, 116, 139 ) );
+    wxFont smallFont = m_cloudStatusLabel->GetFont();
+    smallFont.SetPointSize( std::max( 7, smallFont.GetPointSize() - 1 ) );
+    m_cloudStatusLabel->SetFont( smallFont );
+
+    panelSizer->Add( topBar, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP( 4 ) );
+    panelSizer->Add( m_cloudList, 1, wxEXPAND | wxLEFT | wxRIGHT, FromDIP( 2 ) );
+    panelSizer->Add( m_cloudStatusLabel, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, FromDIP( 4 ) );
+    m_cloudPanel->SetSizer( panelSizer );
+
+    m_btnCloudNew->Bind( wxEVT_BUTTON, [this]( wxCommandEvent& ) { CreateNewCloudProjectInteractive(); } );
+    m_btnCloudRefresh->Bind( wxEVT_BUTTON, [this]( wxCommandEvent& ) { RefreshCloudProjectsAsync(); } );
+    m_btnCloudSync->Bind( wxEVT_BUTTON, [this]( wxCommandEvent& ) { SyncCurrentProjectToCloudAsync( false, true ); } );
+    m_cloudList->Bind( wxEVT_LIST_ITEM_ACTIVATED, &PROJECT_TREE_PANE::onCloudListActivated, this );
+    m_cloudList->Bind( wxEVT_LIST_ITEM_RIGHT_CLICK, &PROJECT_TREE_PANE::onCloudListRightClick, this );
+}
+
+
+void PROJECT_TREE_PANE::onPaneSize( wxSizeEvent& aEvent )
+{
+    Layout();
+    updateCloudListColumns();
+    aEvent.Skip();
+}
+
+
+void PROJECT_TREE_PANE::updateCloudListColumns()
+{
+    if( !m_cloudList )
+        return;
+
+    int totalW = m_cloudList->GetClientSize().x;
+    if( totalW <= 0 )
+        return;
+
+    int verColW  = FromDIP( 46 );
+    int nameColW = std::max( FromDIP( 80 ), totalW - verColW - FromDIP( 4 ) );
+    m_cloudList->SetColumnWidth( 0, nameColW );
+    m_cloudList->SetColumnWidth( 1, verColW );
+}
+
+
+void PROJECT_TREE_PANE::setCloudStatusText( const wxString& aText )
+{
+    if( m_cloudStatusLabel )
+    {
+        m_cloudStatusLabel->SetLabel( aText );
+        m_cloudStatusLabel->SetToolTip( aText );
+    }
+}
+
+
+void PROJECT_TREE_PANE::RefreshCloudProjectsAsync()
+{
+    if( !LANTU_AUTH_MANAGER::Instance().IsLoggedIn() )
+    {
+        m_cloudProjects.clear();
+        m_cloudLoadedUserId = 0;
+        populateCloudListUi();
+        setCloudStatusText( wxString::FromUTF8( "未登录，无法读取云端项目" ) );
+        return;
+    }
+
+    bool expected = false;
+    if( !m_cloudFetchInFlight.compare_exchange_strong( expected, true ) )
+        return;
+
+    int64_t targetUid = LANTU_AUTH_MANAGER::Instance().GetSession().user.id;
+    setCloudStatusText( wxString::FromUTF8( "正在刷新云端项目列表..." ) );
+
+    auto alive = m_cloudAlive;
+    std::thread( [this, alive, targetUid]()
+    {
+        std::vector<LANTU_CLOUD_PROJECT> list;
+        wxString                         err;
+        bool                             ok = LANTU_CLOUD_MANAGER::Instance().FetchProjectList( list, err );
+
+        if( !wxTheApp )
+            return;
+
+        wxTheApp->CallAfter( [this, alive, targetUid, ok, list = std::move( list ), err]()
+        {
+            if( !alive->load() )
+                return;
+
+            m_cloudFetchInFlight.store( false );
+
+            if( !ok )
+            {
+                setCloudStatusText( wxString::FromUTF8( "云端列表加载失败：" ) + err );
+                return;
+            }
+
+            m_cloudLoadedUserId = targetUid;
+            m_cloudProjects     = std::move( list );
+            populateCloudListUi();
+
+            setCloudStatusText( wxString::Format(
+                    wxString::FromUTF8( "共 %zu 个云端项目 · 30 分钟自动同步" ),
+                    m_cloudProjects.size() ) );
+        } );
+    } ).detach();
+}
+
+
+void PROJECT_TREE_PANE::populateCloudListUi()
+{
+    if( !m_cloudList )
+        return;
+
+    wxWindowUpdateLocker lock( m_cloudList );
+    m_cloudList->DeleteAllItems();
+
+    for( size_t i = 0; i < m_cloudProjects.size(); ++i )
+    {
+        const LANTU_CLOUD_PROJECT& p = m_cloudProjects[i];
+        long idx = m_cloudList->InsertItem( static_cast<long>( i ), p.projectName );
+        wxString verStr = p.version > 0 ? wxString::Format( wxS( "v%d" ), p.version )
+                                        : wxString::FromUTF8( "新建" );
+        m_cloudList->SetItem( idx, 1, verStr );
+    }
+
+    updateCloudListColumns();
+    HighlightActiveCloudProject();
+}
+
+
+void PROJECT_TREE_PANE::HighlightActiveCloudProject()
+{
+    if( !m_cloudList )
+        return;
+
+    wxString activeUuid;
+    if( m_Parent && m_Parent->IsProjectActive() )
+    {
+        wxString               projDir = wxPathOnly( m_Parent->GetProjectFileName() );
+        LANTU_CLOUD_LOCAL_META meta;
+        if( LANTU_CLOUD_MANAGER::Instance().ReadProjectMeta( projDir, meta ) )
+            activeUuid = meta.projectUuid;
+    }
+
+    wxFont normalFont = m_cloudList->GetFont();
+    wxFont boldFont   = normalFont;
+    boldFont.SetWeight( wxFONTWEIGHT_BOLD );
+
+    for( size_t i = 0; i < m_cloudProjects.size(); ++i )
+    {
+        long idx = static_cast<long>( i );
+        if( idx >= m_cloudList->GetItemCount() )
+            break;
+
+        bool isActive = !activeUuid.IsEmpty() && m_cloudProjects[i].projectUuid == activeUuid;
+        m_cloudList->SetItemFont( idx, isActive ? boldFont : normalFont );
+        m_cloudList->SetItemTextColour( idx, isActive ? wxColour( 22, 119, 255 )
+                                                      : wxSystemSettings::GetColour( wxSYS_COLOUR_WINDOWTEXT ) );
+        wxString displayName = isActive ? ( wxString::FromUTF8( "● " ) + m_cloudProjects[i].projectName )
+                                        : m_cloudProjects[i].projectName;
+        m_cloudList->SetItemText( idx, displayName );
+    }
+}
+
+
+bool PROJECT_TREE_PANE::CreateNewCloudProjectInteractive()
+{
+    if( !LANTU_AUTH_MANAGER::Instance().IsLoggedIn() )
+    {
+        wxMessageBox( wxString::FromUTF8( "请先登录蓝兔智营账号后再新建云端项目。" ),
+                      wxString::FromUTF8( "提示" ), wxOK | wxICON_INFORMATION, m_Parent );
+        return false;
+    }
+
+    LANTU_NEW_CLOUD_PROJECT_DIALOG dlg( m_Parent );
+    if( dlg.ShowModal() != wxID_OK )
+        return false;
+
+    wxString projName = dlg.GetProjectName();
+    wxString projDesc = dlg.GetDescription();
+    int      layers   = dlg.GetLayers();
+
+    std::atomic<bool>   done{ false };
+    bool                ok = false;
+    LANTU_CLOUD_PROJECT created;
+    wxString            err;
+
+    std::thread worker( [&]()
+    {
+        ok = LANTU_CLOUD_MANAGER::Instance().CreateCloudProject( projName, projDesc, layers, created, err );
+        done.store( true );
+    } );
+
+    {
+        wxBusyCursor busy;
+        auto         start = std::chrono::steady_clock::now();
+        while( !done.load() )
+        {
+            std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+            if( std::chrono::steady_clock::now() - start > std::chrono::milliseconds( 300 ) )
+                wxYield();
+        }
+    }
+    worker.join();
+
+    if( !ok )
+    {
+        DisplayErrorMessage( m_Parent, wxString::FromUTF8( "新建云端项目失败" ), err );
+        return false;
+    }
+
+    wxString   projDir = LANTU_CLOUD_MANAGER::Instance().GetProjectDir( created.projectUuid );
+    wxFileName proFile( projDir, created.projectName, FILEEXT::ProjectFileExtension );
+
+    m_Parent->CreateNewProject( proFile, true );
+
+    LANTU_CLOUD_LOCAL_META meta;
+    meta.userId        = LANTU_AUTH_MANAGER::Instance().GetSession().user.id;
+    meta.projectUuid   = created.projectUuid;
+    meta.projectName   = created.projectName;
+    meta.syncedVersion = 0;
+    LANTU_CLOUD_MANAGER::Instance().WriteProjectMeta( projDir, meta );
+
+    m_cloudProjects.insert( m_cloudProjects.begin(), created );
+    populateCloudListUi();
+
+    m_Parent->LoadProject( proFile );
+    HighlightActiveCloudProject();
+
+    // 立即静默同步初始工程到阿里云 OSS，换电脑马上可见
+    SyncCurrentProjectToCloudAsync( true, false );
+    return true;
+}
+
+
+void PROJECT_TREE_PANE::onCloudListActivated( wxListEvent& aEvent )
+{
+    OpenCloudProjectByIndex( aEvent.GetIndex() );
+}
+
+
+void PROJECT_TREE_PANE::OpenCloudProjectByIndex( long aIndex )
+{
+    if( aIndex < 0 || static_cast<size_t>( aIndex ) >= m_cloudProjects.size() )
+        return;
+
+    LANTU_CLOUD_PROJECT proj = m_cloudProjects[static_cast<size_t>( aIndex )];
+
+    if( m_Parent && m_Parent->IsProjectActive() )
+    {
+        wxString               currDir = wxPathOnly( m_Parent->GetProjectFileName() );
+        LANTU_CLOUD_LOCAL_META activeMeta;
+        if( LANTU_CLOUD_MANAGER::Instance().ReadProjectMeta( currDir, activeMeta )
+            && activeMeta.projectUuid == proj.projectUuid )
+        {
+            setCloudStatusText( wxString::Format( wxString::FromUTF8( "项目「%s」已打开" ), proj.projectName ) );
+            return;
+        }
+    }
+
+    std::atomic<bool> done{ false };
+    bool              ok             = false;
+    bool              needsInitStubs = false;
+    wxFileName        proFile;
+    wxString          err;
+
+    std::thread worker( [&]()
+    {
+        ok = LANTU_CLOUD_MANAGER::Instance().DownloadAndPrepareProject( proj, proFile, needsInitStubs, err );
+        done.store( true );
+    } );
+
+    auto start = std::chrono::steady_clock::now();
+    while( !done.load() && std::chrono::steady_clock::now() - start < std::chrono::milliseconds( 200 ) )
+    {
+        std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+    }
+
+    if( !done.load() )
+    {
+        wxProgressDialog progress(
+                wxString::FromUTF8( "正在打开云端项目" ),
+                wxString::Format( wxString::FromUTF8( "正在从云端同步「%s」，请稍候..." ), proj.projectName ),
+                100, m_Parent, wxPD_APP_MODAL | wxPD_AUTO_HIDE | wxPD_SMOOTH );
+
+        while( !done.load() )
+        {
+            progress.Pulse();
+            std::this_thread::sleep_for( std::chrono::milliseconds( 60 ) );
+            wxYield();
+        }
+    }
+    worker.join();
+
+    if( !ok )
+    {
+        DisplayErrorMessage( m_Parent,
+                             wxString::Format( wxString::FromUTF8( "打开云端项目「%s」失败" ), proj.projectName ),
+                             err );
+        return;
+    }
+
+    if( needsInitStubs )
+        m_Parent->CreateNewProject( proFile, true );
+
+    if( m_Parent->LoadProject( proFile ) )
+    {
+        HighlightActiveCloudProject();
+        setCloudStatusText( wxString::Format(
+                wxString::FromUTF8( "已打开「%s」(v%d)" ), proj.projectName, proj.version ) );
+    }
+}
+
+
+void PROJECT_TREE_PANE::onCloudListRightClick( wxListEvent& aEvent )
+{
+    long idx = aEvent.GetIndex();
+    if( idx < 0 || static_cast<size_t>( idx ) >= m_cloudProjects.size() )
+        return;
+
+    m_cloudList->SetItemState( idx, wxLIST_STATE_SELECTED, wxLIST_STATE_SELECTED );
+    LANTU_CLOUD_PROJECT proj = m_cloudProjects[static_cast<size_t>( idx )];
+
+    wxMenu menu;
+    menu.Append( ID_CLOUD_MENU_OPEN, wxString::FromUTF8( "打开此云端项目" ) );
+    menu.Append( ID_CLOUD_MENU_SYNC_NOW, wxString::FromUTF8( "立即同步当前工程到云端" ) );
+    menu.AppendSeparator();
+    menu.Append( ID_CLOUD_MENU_EXPORT, wxString::FromUTF8( "导出为本地 ZIP 压缩包..." ) );
+    menu.Append( ID_CLOUD_MENU_RENAME, wxString::FromUTF8( "重命名云端项目..." ) );
+    menu.AppendSeparator();
+    menu.Append( ID_CLOUD_MENU_DELETE, wxString::FromUTF8( "删除云端项目..." ) );
+
+    menu.Bind( wxEVT_MENU, [this, idx]( wxCommandEvent& ) { OpenCloudProjectByIndex( idx ); }, ID_CLOUD_MENU_OPEN );
+    menu.Bind( wxEVT_MENU, [this]( wxCommandEvent& ) { SyncCurrentProjectToCloudAsync( false, true ); }, ID_CLOUD_MENU_SYNC_NOW );
+    menu.Bind( wxEVT_MENU, [this, proj]( wxCommandEvent& ) { onCloudExportZip( proj ); }, ID_CLOUD_MENU_EXPORT );
+    menu.Bind( wxEVT_MENU, [this, proj]( wxCommandEvent& ) { onCloudRenameProject( proj ); }, ID_CLOUD_MENU_RENAME );
+    menu.Bind( wxEVT_MENU, [this, proj]( wxCommandEvent& ) { onCloudDeleteProject( proj ); }, ID_CLOUD_MENU_DELETE );
+
+    m_cloudList->PopupMenu( &menu, aEvent.GetPoint() );
+}
+
+
+void PROJECT_TREE_PANE::onCloudRenameProject( const LANTU_CLOUD_PROJECT& aProject )
+{
+    wxTextEntryDialog dlg( m_Parent,
+                           wxString::FromUTF8( "请输入新的云端项目名称：" ),
+                           wxString::FromUTF8( "重命名云端项目" ),
+                           aProject.projectName );
+    if( dlg.ShowModal() != wxID_OK )
+        return;
+
+    wxString newName = dlg.GetValue().Strip( wxString::both );
+    if( newName == aProject.projectName )
+        return;
+
+    wxString err;
+    if( !LANTU_CLOUD_MANAGER::ValidateProjectName( newName, err ) )
+    {
+        DisplayErrorMessage( m_Parent, err );
+        return;
+    }
+
+    LANTU_CLOUD_PROJECT updated;
+    bool                ok = false;
+    {
+        wxBusyCursor busy;
+        ok = LANTU_CLOUD_MANAGER::Instance().RenameCloudProject( aProject.projectUuid, newName, updated, err );
+    }
+
+    if( !ok )
+    {
+        DisplayErrorMessage( m_Parent, wxString::FromUTF8( "重命名失败" ), err );
+        return;
+    }
+
+    for( LANTU_CLOUD_PROJECT& p : m_cloudProjects )
+    {
+        if( p.projectUuid == aProject.projectUuid )
+        {
+            p.projectName = updated.projectName;
+            break;
+        }
+    }
+    populateCloudListUi();
+    setCloudStatusText( wxString::Format( wxString::FromUTF8( "已重命名为「%s」" ), updated.projectName ) );
+}
+
+
+void PROJECT_TREE_PANE::onCloudDeleteProject( const LANTU_CLOUD_PROJECT& aProject )
+{
+    wxMessageDialog confirm(
+            m_Parent,
+            wxString::Format( wxString::FromUTF8( "确定要删除云端项目「%s」吗？\n删除后将不再在云端列表中显示。" ),
+                              aProject.projectName ),
+            wxString::FromUTF8( "删除云端项目" ),
+            wxYES_NO | wxNO_DEFAULT | wxICON_WARNING );
+    confirm.SetYesNoLabels( wxString::FromUTF8( "确认删除" ), wxString::FromUTF8( "取消" ) );
+
+    if( confirm.ShowModal() != wxID_YES )
+        return;
+
+    if( m_Parent && m_Parent->IsProjectActive() )
+    {
+        wxString               currDir = wxPathOnly( m_Parent->GetProjectFileName() );
+        LANTU_CLOUD_LOCAL_META activeMeta;
+        if( LANTU_CLOUD_MANAGER::Instance().ReadProjectMeta( currDir, activeMeta )
+            && activeMeta.projectUuid == aProject.projectUuid )
+        {
+            if( !m_Parent->CloseProject( false ) )
+                return;
+        }
+    }
+
+    wxString err;
+    bool     ok = false;
+    {
+        wxBusyCursor busy;
+        ok = LANTU_CLOUD_MANAGER::Instance().DeleteCloudProject( aProject.projectUuid, err );
+    }
+
+    if( !ok )
+    {
+        DisplayErrorMessage( m_Parent, wxString::FromUTF8( "删除云端项目失败" ), err );
+        return;
+    }
+
+    m_cloudProjects.erase(
+            std::remove_if( m_cloudProjects.begin(), m_cloudProjects.end(),
+                            [&]( const LANTU_CLOUD_PROJECT& p ) { return p.projectUuid == aProject.projectUuid; } ),
+            m_cloudProjects.end() );
+    populateCloudListUi();
+    setCloudStatusText( wxString::Format( wxString::FromUTF8( "已删除项目「%s」" ), aProject.projectName ) );
+}
+
+
+void PROJECT_TREE_PANE::onCloudExportZip( const LANTU_CLOUD_PROJECT& aProject )
+{
+    if( m_Parent && m_Parent->IsProjectActive() )
+    {
+        wxString               currDir = wxPathOnly( m_Parent->GetProjectFileName() );
+        LANTU_CLOUD_LOCAL_META activeMeta;
+        if( LANTU_CLOUD_MANAGER::Instance().ReadProjectMeta( currDir, activeMeta )
+            && activeMeta.projectUuid == aProject.projectUuid )
+        {
+            flushOpenEditorsToDisk();
+        }
+    }
+
+    wxFileName proFile;
+    bool       needsInit = false;
+    wxString   err;
+    bool       prepared  = false;
+    {
+        wxBusyCursor busy;
+        prepared = LANTU_CLOUD_MANAGER::Instance().DownloadAndPrepareProject( aProject, proFile, needsInit, err );
+    }
+
+    if( !prepared )
+    {
+        DisplayErrorMessage( m_Parent, wxString::FromUTF8( "导出前准备工程文件失败" ), err );
+        return;
+    }
+
+    wxFileDialog saveDlg( m_Parent,
+                          wxString::FromUTF8( "导出云端项目为本地 ZIP" ),
+                          PATHS::GetDefaultUserProjectsPath(),
+                          aProject.projectName + wxS( ".zip" ),
+                          wxString::FromUTF8( "ZIP 压缩包 (*.zip)|*.zip" ),
+                          wxFD_SAVE | wxFD_OVERWRITE_PROMPT );
+
+    if( saveDlg.ShowModal() != wxID_OK )
+        return;
+
+    wxString projDir = LANTU_CLOUD_MANAGER::Instance().GetProjectDir( aProject.projectUuid );
+    if( !LANTU_CLOUD_MANAGER::Instance().ExportProjectToZip( projDir, saveDlg.GetPath(), err ) )
+    {
+        DisplayErrorMessage( m_Parent, wxString::FromUTF8( "导出 ZIP 失败" ), err );
+        return;
+    }
+
+    wxMessageBox( wxString::Format( wxString::FromUTF8( "项目「%s」已成功导出至：\n%s" ),
+                                    aProject.projectName, saveDlg.GetPath() ),
+                  wxString::FromUTF8( "导出成功" ), wxOK | wxICON_INFORMATION, m_Parent );
+}
+
+
+void PROJECT_TREE_PANE::flushOpenEditorsToDisk()
+{
+    if( !m_Parent || !m_Parent->IsProjectActive() )
+        return;
+
+    const std::pair<FRAME_T, MAIL_T> targets[] = {
+        { FRAME_SCH, MAIL_SCH_SAVE },
+        { FRAME_PCB_EDITOR, MAIL_PCB_SAVE },
+    };
+
+    for( const auto& target : targets )
+    {
+        KIWAY_PLAYER* frame = m_Parent->Kiway().Player( target.first, false );
+        if( frame && frame->IsContentModified() )
+        {
+            std::string payload;
+            m_Parent->Kiway().ExpressMail( target.first, target.second, payload );
+        }
+    }
+
+    if( m_Parent->GetSettingsManager() )
+        m_Parent->GetSettingsManager()->SaveProject();
+}
+
+
+void PROJECT_TREE_PANE::onCloudAutoSyncTimer( wxTimerEvent& )
+{
+    if( !LANTU_AUTH_MANAGER::Instance().IsLoggedIn() || !m_Parent || !m_Parent->IsProjectActive() )
+        return;
+
+    SyncCurrentProjectToCloudAsync( true, true );
+}
+
+
+void PROJECT_TREE_PANE::SyncCurrentProjectToCloudAsync( bool aSilent, bool aFlushEditors )
+{
+    if( !LANTU_AUTH_MANAGER::Instance().IsLoggedIn() || !m_Parent || !m_Parent->IsProjectActive() )
+    {
+        if( !aSilent )
+            wxMessageBox( wxString::FromUTF8( "请先打开一个云端项目后再执行同步。" ),
+                          wxString::FromUTF8( "云端同步" ), wxOK | wxICON_INFORMATION, m_Parent );
+        return;
+    }
+
+    wxString               projDir = wxPathOnly( m_Parent->GetProjectFileName() );
+    LANTU_CLOUD_LOCAL_META meta;
+    if( !LANTU_CLOUD_MANAGER::Instance().ReadProjectMeta( projDir, meta ) || !meta.IsValid() )
+    {
+        if( !aSilent )
+        {
+            wxMessageBox( wxString::FromUTF8( "当前打开的是本地独立工程，未绑定云端项目。\n"
+                                              "如需自动云端同步，请通过「+新建」创建云端项目。" ),
+                          wxString::FromUTF8( "云端同步" ), wxOK | wxICON_INFORMATION, m_Parent );
+        }
+        return;
+    }
+
+    bool expected = false;
+    if( !m_cloudSyncInFlight.compare_exchange_strong( expected, true ) )
+    {
+        if( !aSilent )
+            setCloudStatusText( wxString::FromUTF8( "正在同步中，请稍候..." ) );
+        return;
+    }
+
+    if( aFlushEditors )
+        flushOpenEditorsToDisk();
+
+    setCloudStatusText( wxString::Format( wxString::FromUTF8( "正在同步「%s」到云端..." ), meta.projectName ) );
+
+    auto     alive    = m_cloudAlive;
+    wxString uuid     = meta.projectUuid;
+    wxString projName = meta.projectName;
+
+    std::thread( [this, alive, projDir, uuid, projName, aSilent]()
+    {
+        bool     skipped    = false;
+        int      newVersion = 0;
+        wxString err;
+        bool     ok = LANTU_CLOUD_MANAGER::Instance().SyncProjectDirToCloud(
+                projDir, uuid, projName, skipped, newVersion, err );
+
+        if( !wxTheApp )
+            return;
+
+        wxTheApp->CallAfter( [this, alive, uuid, projName, aSilent, ok, skipped, newVersion, err]()
+        {
+            if( !alive->load() )
+                return;
+
+            m_cloudSyncInFlight.store( false );
+
+            wxString nowStr = wxDateTime::Now().Format( wxS( "%H:%M" ) );
+
+            if( !ok )
+            {
+                wxString failMsg = wxString::Format( wxString::FromUTF8( "云端同步失败 (%s)" ), nowStr );
+                setCloudStatusText( failMsg );
+                if( !aSilent )
+                    DisplayErrorMessage( m_Parent, wxString::FromUTF8( "同步至阿里云 OSS 失败" ), err );
+                return;
+            }
+
+            if( newVersion > 0 )
+            {
+                for( LANTU_CLOUD_PROJECT& p : m_cloudProjects )
+                {
+                    if( p.projectUuid == uuid )
+                    {
+                        p.version      = newVersion;
+                        p.hasCloudFile = true;
+                        break;
+                    }
+                }
+                populateCloudListUi();
+            }
+
+            wxString msg;
+            if( skipped )
+            {
+                msg = wxString::Format( wxString::FromUTF8( "云端已是最新 (%s · v%d)" ), nowStr, newVersion );
+            }
+            else
+            {
+                msg = wxString::Format(
+                        aSilent ? wxString::FromUTF8( "已于 %s 自动保存至云端 (v%d)" )
+                                : wxString::FromUTF8( "已于 %s 手动同步至云端 (v%d)" ),
+                        nowStr, newVersion );
+            }
+
+            setCloudStatusText( msg );
+            if( m_Parent )
+                m_Parent->SetStatusText( msg, 0 );
+        } );
+    } ).detach();
+}
+
+
+void PROJECT_TREE_PANE::SyncCurrentProjectToCloudBlocking()
+{
+    if( !LANTU_AUTH_MANAGER::Instance().IsLoggedIn() || !m_Parent || !m_Parent->IsProjectActive() )
+        return;
+
+    wxString               projDir = wxPathOnly( m_Parent->GetProjectFileName() );
+    LANTU_CLOUD_LOCAL_META meta;
+    if( !LANTU_CLOUD_MANAGER::Instance().ReadProjectMeta( projDir, meta ) || !meta.IsValid() )
+        return;
+
+    auto waitStart = std::chrono::steady_clock::now();
+    while( m_cloudSyncInFlight.load()
+           && std::chrono::steady_clock::now() - waitStart < std::chrono::seconds( 10 ) )
+    {
+        std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
+        wxYield();
+    }
+
+    bool expected = false;
+    if( !m_cloudSyncInFlight.compare_exchange_strong( expected, true ) )
+        return;
+
+    std::atomic<bool> done{ false };
+    bool              ok         = false;
+    bool              skipped    = false;
+    int               newVersion = 0;
+    wxString          err;
+
+    std::thread worker( [&]()
+    {
+        ok = LANTU_CLOUD_MANAGER::Instance().SyncProjectDirToCloud(
+                projDir, meta.projectUuid, meta.projectName, skipped, newVersion, err );
+        done.store( true );
+    } );
+
+    auto start = std::chrono::steady_clock::now();
+    while( !done.load() && std::chrono::steady_clock::now() - start < std::chrono::milliseconds( 250 ) )
+    {
+        std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+    }
+
+    if( !done.load() )
+    {
+        wxProgressDialog progress(
+                wxString::FromUTF8( "正在同步云端工程" ),
+                wxString::Format( wxString::FromUTF8( "正在将「%s」保存至云端..." ), meta.projectName ),
+                100, m_Parent, wxPD_APP_MODAL | wxPD_AUTO_HIDE | wxPD_SMOOTH );
+        while( !done.load() )
+        {
+            progress.Pulse();
+            std::this_thread::sleep_for( std::chrono::milliseconds( 60 ) );
+            wxYield();
+        }
+    }
+
+    worker.join();
+    m_cloudSyncInFlight.store( false );
+
+    if( ok && newVersion > 0 )
+    {
+        for( LANTU_CLOUD_PROJECT& p : m_cloudProjects )
+        {
+            if( p.projectUuid == meta.projectUuid )
+            {
+                p.version      = newVersion;
+                p.hasCloudFile = true;
+                break;
+            }
+        }
+        populateCloudListUi();
+    }
 }
 
 
@@ -795,6 +1729,7 @@ void PROJECT_TREE_PANE::ReCreateTreePrj()
                 wxLogTrace( traceGit, "PROJECT_TREE_PANE::ReCreateTreePrj: starting timers" );
                 m_gitSyncTimer.Start( 100, wxTIMER_ONE_SHOT );
                 m_gitStatusTimer.Start( 500, wxTIMER_ONE_SHOT );
+                HighlightActiveCloudProject();
             } );
 }
 
@@ -1194,6 +2129,13 @@ void PROJECT_TREE_PANE::onSelect( wxTreeEvent& Event )
 
 void PROJECT_TREE_PANE::onIdle( wxIdleEvent& aEvent )
 {
+    if( LANTU_AUTH_MANAGER::Instance().IsLoggedIn()
+        && !m_cloudFetchInFlight.load()
+        && LANTU_AUTH_MANAGER::Instance().GetSession().user.id != m_cloudLoadedUserId )
+    {
+        RefreshCloudProjectsAsync();
+    }
+
     // Idle executes once all other events finished processing.  This makes it ideal to launch
     // a new window without starting Focus wars.
     if( m_watcherNeedReset )
@@ -1798,6 +2740,8 @@ void PROJECT_TREE_PANE::EmptyTreePrj()
             m_TreeProject->SetGitRepo( nullptr );
         }
     }
+
+    HighlightActiveCloudProject();
 }
 
 

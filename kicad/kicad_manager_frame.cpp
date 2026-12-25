@@ -973,6 +973,8 @@ public:
         }
 
         RefreshAccountDisplay();
+        if( auto* treePane = dynamic_cast<PROJECT_TREE_PANE*>( m_projectTreePane ) )
+            treePane->RefreshCloudProjectsAsync();
         SyncChromeToActiveTab();
     }
 
@@ -2563,6 +2565,9 @@ bool KICAD_MANAGER_FRAME::CloseProject( bool aSave )
             }
         }
 
+        if( aSave && m_projectTreePane )
+            m_projectTreePane->SyncCurrentProjectToCloudBlocking();
+
         m_active_project = false;
 
         if( Pgm().GetCommonSettings()
@@ -2719,6 +2724,7 @@ bool KICAD_MANAGER_FRAME::LoadProject( const wxFileName& aProjectFileName )
     settings->SaveToFile( Pgm().GetSettingsManager().GetPathForSettingsFile( settings ) );
 
     m_projectTreePane->ReCreateTreePrj();
+    m_projectTreePane->HighlightActiveCloudProject();
     m_historyPane->RefreshHistory( Prj().GetProjectPath() );
 
     for( const wxString& jobset : Prj().GetLocalSettings().m_OpenJobSets )

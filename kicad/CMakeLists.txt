@@ -41,6 +41,7 @@ set( KICAD_SRCS
     import_project.cpp
     kicad_manager_frame.cpp
     lantu_auth_manager.cpp
+    lantu_cloud_manager.cpp
     local_history_pane.cpp
     menubar.cpp
     mergetool_frame.cpp

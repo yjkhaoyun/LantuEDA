@@ -53,6 +53,7 @@
 #include <wx/filedlg.h>
 #include "dialog_pcm.h"
 #include <project/project_archiver.h>
+#include <lantu_auth_manager.h>
 #include <project_tree_pane.h>
 #include <project_tree.h>
 #include <project_tree_traverser.h>
@@ -145,6 +146,17 @@ wxFileName KICAD_MANAGER_CONTROL::newProjectDirectory( wxString* aFileName, bool
 
 int KICAD_MANAGER_CONTROL::NewProject( const TOOL_EVENT& aEvent )
 {
+    // LantuEDA 免选目录新建云端项目（对标嘉立创 EDA 专业版：仅输项目名，自动托管在工作区并同步至阿里云 OSS）
+    if( LANTU_AUTH_MANAGER::Instance().IsLoggedIn() )
+    {
+        if( PROJECT_TREE_PANE* pane = dynamic_cast<PROJECT_TREE_PANE*>( m_frame->GetToolCanvas() ) )
+        {
+            bool created = false;
+            RunMainStack( [&]() { created = pane->CreateNewCloudProjectInteractive(); } );
+            return created ? 0 : -1;
+        }
+    }
+
     // The built-in "default" template lives in the stable default user templates path so that it
     // is always available regardless of how KICAD_USER_TEMPLATE_DIR is configured.  Seeding it
     // into KICAD_USER_TEMPLATE_DIR would hide the default whenever the user points that variable
@@ -718,6 +730,8 @@ int KICAD_MANAGER_CONTROL::SaveProjectAs( const TOOL_EVENT& aEvent )
 int KICAD_MANAGER_CONTROL::Refresh( const TOOL_EVENT& aEvent )
 {
     m_frame->RefreshProjectTree();
+    if( PROJECT_TREE_PANE* pane = dynamic_cast<PROJECT_TREE_PANE*>( m_frame->GetToolCanvas() ) )
+        pane->RefreshCloudProjectsAsync();
     return 0;
 }
 

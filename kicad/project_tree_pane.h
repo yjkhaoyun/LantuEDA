@@ -26,11 +26,14 @@
 #ifndef TREEPRJ_FRAME_H
 #define TREEPRJ_FRAME_H
 
+#include <atomic>
+#include <cstdint>
+#include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
-#include <future>
 #include <wx/datetime.h>
 #include <wx/fswatcher.h>
 #include <wx/laywin.h>
@@ -38,15 +41,22 @@
 #include <wx/treebase.h>
 
 #include <git/kicad_git_common.h>
+#include "lantu_cloud_manager.h"
 #include "tree_file_type.h"
 
 
 class KICAD_MANAGER_FRAME;
 class PROJECT_TREE_ITEM;
 class PROJECT_TREE;
+class wxBoxSizer;
+class wxButton;
+class wxListCtrl;
+class wxListEvent;
+class wxPanel;
+class wxStaticText;
 
 /** PROJECT_TREE_PANE
- * Window to display the tree files
+ * Window to display LantuEDA cloud projects and current project file tree
  */
 class PROJECT_TREE_PANE : public wxSashLayoutWindow
 {
@@ -74,253 +84,83 @@ public:
      */
     void EmptyTreePrj();
 
+    // --- LantuEDA Cloud Project Workflow ---
+    void RefreshCloudProjectsAsync();
+    bool CreateNewCloudProjectInteractive();
+    void OpenCloudProjectByIndex( long aIndex );
+    void SyncCurrentProjectToCloudAsync( bool aSilent, bool aFlushEditors = true );
+    void SyncCurrentProjectToCloudBlocking();
+    void HighlightActiveCloudProject();
+
 protected:
     static wxString GetFileExt( TREE_FILE_TYPE type );
 
-    /**
-     * Function GetSelectedData
-     * return the item data from item currently selected (highlighted)
-     * Note this is not necessary the "clicked" item,
-     * because when expanding, collapsing an item this item is not selected
-     */
     std::vector<PROJECT_TREE_ITEM*> GetSelectedData();
 
-    /**
-     * Function GetItemIdData
-     * return the item data corresponding to a wxTreeItemId identifier
-     * @param  aId = the wxTreeItemId identifier.
-     * @return a PROJECT_TREE_ITEM pointer corresponding to item id aId
-     */
     PROJECT_TREE_ITEM* GetItemIdData( wxTreeItemId aId );
 
 private:
-    /**
-     * Called on a double click on an item
-     */
     void onSelect( wxTreeEvent& Event );
-
-    /**
-     * Called on a click on the + or - button of an item with children
-     */
     void onExpand( wxTreeEvent& Event );
-
-    /**
-     * Called on a right click on an item
-     */
     void onRight( wxTreeEvent& Event );
-
-    /**
-     * Function onOpenSelectedFileWithTextEditor
-     * Call the text editor to open the selected file in the tree project
-     */
     void onOpenSelectedFileWithTextEditor( wxCommandEvent& event );
-
-    /**
-     * Function onDeleteFile
-     * Delete the selected file or directory in the tree project
-     */
     void onDeleteFile( wxCommandEvent& event );
-
-    /**
-     * Function onRenameFile
-     * Rename the selected file or directory in the tree project
-     */
     void onRenameFile( wxCommandEvent& event );
-
-    /**
-     * Function onOpenDirectory
-     * Handles the right-click menu for opening a directory in the current system file browser
-     */
     void onOpenDirectory( wxCommandEvent& event );
-
-    /**
-     * Function onCreateNewDirectory
-     * Creates a new subdirectory inside the current kicad project directory the user is
-     * prompted to enter a directory name
-     */
     void onCreateNewDirectory( wxCommandEvent& event );
-
-    /**
-     * Switch to a other project selected from the tree project (by selecting an other .pro
-     * file inside the current project folder)
-     */
     void onSwitchToSelectedProject( wxCommandEvent& event );
-
-    /**
-     * Idle event handler, used process the selected items at a point in time
-     * when all other events have been consumed
-     */
     void onIdle( wxIdleEvent& aEvent );
-
-    /**
-     * We don't have uniform borders so we have to draw them ourselves.
-     */
     void onPaint( wxPaintEvent& aEvent );
+    void onPaneSize( wxSizeEvent& aEvent );
 
-    /**
-     * Initialize a new git repository in the current project directory
-    */
+    // --- LantuEDA Cloud UI & Sync Handlers ---
+    void initCloudPanel();
+    void populateCloudListUi();
+    void updateCloudListColumns();
+    void setCloudStatusText( const wxString& aText );
+    void flushOpenEditorsToDisk();
+    void onCloudListActivated( wxListEvent& aEvent );
+    void onCloudListRightClick( wxListEvent& aEvent );
+    void onCloudAutoSyncTimer( wxTimerEvent& aEvent );
+    void onCloudRenameProject( const LANTU_CLOUD_PROJECT& aProject );
+    void onCloudDeleteProject( const LANTU_CLOUD_PROJECT& aProject );
+    void onCloudExportZip( const LANTU_CLOUD_PROJECT& aProject );
+
     void onGitInitializeProject( wxCommandEvent& event );
-
-    /**
-     * Configure (or change) the default remote on an already-initialized repository
-    */
     void onGitRemoteSettings( wxCommandEvent& event );
-
-    /**
-     * Commit the current project saved changes to the git repository
-    */
     void onGitCommit( wxCommandEvent& event );
-
-    /**
-     * Amend (rewrite) the last commit on the current branch
-    */
     void onGitAmendCommit( wxCommandEvent& event );
-
-    /**
-     * Pull the latest changes from the git repository
-    */
     void onGitPullProject( wxCommandEvent& event );
-
-    /**
-     * Push the current project changes to the git repository
-    */
     void onGitPushProject( wxCommandEvent& event );
-
-    /**
-     * Switch to a different branch in the git repository
-    */
     void onGitSwitchBranch( wxCommandEvent& event );
-
-    /**
-     * Compare the current project to a different branch in the git repository
-    */
     void onGitCompare( wxCommandEvent& event );
-
-    /**
-     * Remove the git repository from the current project directory
-    */
     void onGitRemoveVCS( wxCommandEvent& event );
-
-    /**
-     * Add a file to the git index
-    */
     void onGitAddToIndex( wxCommandEvent& event );
-
-    /**
-     * Remove a file from the git index
-    */
     void onGitRemoveFromIndex( wxCommandEvent& event );
-
-    /**
-     * Sync the current project with the git repository
-    */
     void onGitSyncProject( wxCommandEvent& event );
-
-    /**
-     * Fetch the latest changes from the git repository
-    */
     void onGitFetch( wxCommandEvent& event );
-
-    /**
-     * Resolve conflicts in the git repository
-    */
     void onGitResolveConflict( wxCommandEvent& event );
-
-    /**
-     * Revert the local repository to the last commit
-    */
     void onGitRevertLocal( wxCommandEvent& event );
-
-    /**
-     * Run a selected jobs file
-     */
     void onRunSelectedJobsFile( wxCommandEvent& event );
-
-    /**
-     * Updates the icons shown in the tree project to reflect the current git status
-    */
     void updateGitStatusIcons();
-
-    /**
-     * This is a threaded call that will change the map of git status icons for use in
-     *  the main thread
-     */
     void updateGitStatusIconMap();
-
-    /**
-     * Updates the map of the wxtreeitemid to the name of each file for use in the thread
-     */
     void updateTreeCache();
-
-    /**
-     * Releases the git repository handle, deferring the free to the orphan registry while a
-     * background git operation still holds the action mutex
-     */
     void releaseGitRepo();
-
-    /**
-     * Returns true if the current project has any uncommitted changes
-    */
     bool hasChangedFiles();
-
-    /**
-     * Returns true if the current project has local commits that have not been pushed to the
-     * remote repository
-    */
     bool hasLocalCommits();
-
-    /**
-     * Shutdown the file watcher.  Used when closing to prevent post-free access into the project
-     * tree.  (Using the destructor doesn't work as wxWidgets defers destruction in some cases.)
-     */
     void shutdownFileWatcher();
 
-    /**
-     * Function addItemToProjectTree
-     * @brief  Add the file or directory aName to the project tree
-     * @param aName = the filename or the directory name to add in tree
-     * @param aParent = the wxTreeItemId item where to add sub tree items
-     * @param aRecurse = true to add file or subdir names to the current tree item
-     *                   false to stop file add.
-     * @return the Id for the new tree item
-     */
     wxTreeItemId addItemToProjectTree( const wxString& aName, const wxTreeItemId& aParent,
                                        std::vector<wxString>* aProjectNames, bool aRecurse );
 
-    /**
-     * Function findSubdirTreeItem
-     * searches for the item in tree project which is the node of the subdirectory aSubDir
-     * @param aSubDir = the directory to find in tree
-     * @return the opaque reference to the tree item; if not found, return an invalid tree item
-     *         so that wxTreeItemId::IsOk() can be used to test the returned value
-     */
     wxTreeItemId findSubdirTreeItem( const wxString& aSubDir );
-
-    /**
-     * called when a file or directory is modified/created/deleted
-     * The tree project is modified when a file or directory is created/deleted/renamed to
-     * reflect the file change
-     */
     void onFileSystemEvent( wxFileSystemWatcherEvent& event );
-
-    void onThemeChanged( wxSysColourChangedEvent &aEvent );
-
-    /**
-     * Returns true if the file has already been added to the repository or
-     * false if it has not been added yet.
-    */
+    void onThemeChanged( wxSysColourChangedEvent& aEvent );
     bool canFileBeAddedToVCS( const wxString& aFilePath );
-
     void onGitSyncTimer( wxTimerEvent& event );
-
     void onGitStatusTimer( wxTimerEvent& event );
-
     void gitStatusTimerHandler();
-
-    /// Show a short message in the project status bar after a git operation.
     void showGitFeedback( const wxString& aText );
-
     void onGitFeedbackTimer( wxTimerEvent& event );
 
 public:
@@ -328,14 +168,12 @@ public:
     PROJECT_TREE*           m_TreeProject;
 
 private:
-    bool                    m_isRenaming;       // Are we in the process of renaming a file
+    bool                    m_isRenaming;
     wxTreeItemId            m_root;
     std::vector<wxString>   m_filters;
-    wxFileSystemWatcher*    m_watcher;          // file system watcher
+    wxFileSystemWatcher*    m_watcher;
     PROJECT_TREE_ITEM*      m_selectedItem;
-    bool                    m_watcherNeedReset; // true if FileWatcherReset() must be called
-                                                // (during an idle time for instance) after
-                                                // the main loop event handler is started
+    bool                    m_watcherNeedReset;
     int                     m_gitLastError;
     wxString                m_gitCurrentBranchName;
     wxString                m_gitCurrentUpstream;
@@ -350,6 +188,21 @@ private:
     std::mutex                                       m_gitStatusMutex;
     std::map<wxTreeItemId, KIGIT_COMMON::GIT_STATUS> m_gitStatusIcons;
     bool                                             m_gitIconsInitialized;
+
+    // LantuEDA Cloud Panel & 30-min Auto-Sync
+    std::shared_ptr<std::atomic<bool>> m_cloudAlive;
+    std::atomic<bool>                  m_cloudSyncInFlight{ false };
+    std::atomic<bool>                  m_cloudFetchInFlight{ false };
+    int64_t                            m_cloudLoadedUserId = 0;
+    wxBoxSizer*                        m_mainSizer         = nullptr;
+    wxPanel*                           m_cloudPanel        = nullptr;
+    wxListCtrl*                        m_cloudList         = nullptr;
+    wxStaticText*                      m_cloudStatusLabel  = nullptr;
+    wxButton*                          m_btnCloudNew       = nullptr;
+    wxButton*                          m_btnCloudRefresh   = nullptr;
+    wxButton*                          m_btnCloudSync      = nullptr;
+    std::vector<LANTU_CLOUD_PROJECT>   m_cloudProjects;
+    wxTimer                            m_cloudAutoSyncTimer;
 
     DECLARE_EVENT_TABLE()
 };
