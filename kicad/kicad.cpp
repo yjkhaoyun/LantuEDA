@@ -54,6 +54,7 @@
 #include <git/libgit_backend.h>
 #include <cstdlib>
 
+#include "lantu_auth_manager.h"
 #include "pgm_kicad.h"
 #include "kicad_manager_frame.h"
 #include "mergetool_frame.h"
@@ -265,9 +266,18 @@ bool PGM_KICAD::OnPgmInit()
             insertExpanded( it->second.GetValue() );
     }
 
-    wxFrame*              frame         = nullptr;
-    KIWAY_PLAYER*         playerFrame   = nullptr;
-    KICAD_MANAGER_FRAME*  managerFrame  = nullptr;
+    // LantuEDA 强制登录门禁（14 天 DPAPI 凭证校验；未登录或直接关闭登录窗则退出软件）
+    if( appType != FRAME_MERGETOOL )
+    {
+        HideSplash();
+
+        if( !LANTU_AUTH_MANAGER::Instance().EnsureAuthenticated( nullptr ) )
+            return false;
+    }
+
+    wxFrame*              frame          = nullptr;
+    KIWAY_PLAYER*         playerFrame    = nullptr;
+    KICAD_MANAGER_FRAME*  managerFrame   = nullptr;
     MERGETOOL_FRAME*      mergetoolFrame = nullptr;
 
     // Editor frames register their API handlers in their constructors, so the API server must

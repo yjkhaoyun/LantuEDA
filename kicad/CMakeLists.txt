@@ -30,6 +30,7 @@ set( KICAD_SRCS
     dialogs/dialog_template_selector_base.cpp
     dialogs/dialog_template_selector.cpp
     dialogs/dialog_edit_cfg.cpp
+    dialogs/lantu_login_dialog.cpp
     dialogs/panel_kicad_launcher_base.cpp
     dialogs/panel_kicad_launcher.cpp
     dialogs/panel_jobset_base.cpp
@@ -39,6 +40,7 @@ set( KICAD_SRCS
     import_proj.cpp
     import_project.cpp
     kicad_manager_frame.cpp
+    lantu_auth_manager.cpp
     local_history_pane.cpp
     menubar.cpp
     mergetool_frame.cpp
@@ -217,6 +219,10 @@ endif()
 
 target_link_libraries( kicad pcm )
 target_link_libraries( kicad-cli pcm )
+
+if( WIN32 )
+    target_link_libraries( kicad winhttp crypt32 )
+endif()
 
 install( TARGETS kicad
     DESTINATION ${KICAD_BIN}

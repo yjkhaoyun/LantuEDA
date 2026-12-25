@@ -20,6 +20,7 @@
  */
 
 #include "kicad_id.h"
+#include "lantu_auth_manager.h"
 #include "pcm.h"
 #include "pgm_kicad.h"
 #include "project_tree.h"
@@ -116,13 +117,13 @@
 #define PROJECT_FILES_CAPTION  _( "Project Files" )
 
 #define ID_INIT_WATCHED_PATHS  52913
-#define ID_LANTU_ACTIVATE_TAB  59901
+#define ID_LANTU_ACTIVATE_TAB  26901
 
 #define SEP()   wxFileName::GetPathSeparator()
 
 
 // ============================================================================
-// LantuEDA 单窗口标签页工作台 & 顶部动态菜单栏引擎（含 Alt+3 重复跳转修复）
+// LantuEDA 单窗口标签页工作台 & 顶部动态菜单栏引擎（含 Alt+3 重复跳转修复 + 账号胶囊）
 // ============================================================================
 namespace
 {
@@ -169,9 +170,9 @@ static LRESULT CALLBACK LantuEmbeddedChildWndProc( HWND aHwnd, UINT aMsg, WPARAM
 
 
 /**
- * 顶部全局动态菜单栏（含右侧快捷面板折叠按钮）：
+ * 顶部全局动态菜单栏（含右侧快捷面板折叠按钮与当前登录账号胶囊）：
  * 1. 左侧自动映射当前激活标签页（开始页 / 原理图 / PCB / 3D视图等）的原生 wxMenuBar；
- * 2. 右侧提供【工程栏】与【属性栏】一键显隐开关，随时释放最大画布空间；
+ * 2. 右侧提供【工程栏】、【属性栏】开关与【蓝兔账号】下拉菜单（支持查看状态与退出/切换账号）；
  * 3. 使用 TPM_RETURNCMD 精准捕获 3D 查看器/切换视图菜单命令，确保已打开的标签可直接激活。
  */
 class LANTU_PROXY_MENUBAR : public wxPanel
@@ -200,11 +201,13 @@ public:
 
     void SetCallbacks( std::function<void()> aOnToggleProjectTree,
                        std::function<void()> aOnToggleProperties,
+                       std::function<void( const wxPoint& )> aOnAccountClick,
                        std::function<void( wxFrame*, const wxString& )> aOnMenuCommand,
                        std::function<void()> aOnRestoreFocus )
     {
         m_onToggleProjectTree = std::move( aOnToggleProjectTree );
         m_onToggleProperties  = std::move( aOnToggleProperties );
+        m_onAccountClick      = std::move( aOnAccountClick );
         m_onMenuCommand       = std::move( aOnMenuCommand );
         m_onRestoreFocus      = std::move( aOnRestoreFocus );
     }
@@ -231,6 +234,15 @@ public:
         }
     }
 
+    void SetAccountLabel( const wxString& aLabel )
+    {
+        if( m_accountLabel != aLabel )
+        {
+            m_accountLabel = aLabel;
+            Refresh();
+        }
+    }
+
     wxFrame* GetTargetFrame() const { return m_targetFrame; }
 
 private:
@@ -238,14 +250,17 @@ private:
     std::vector<wxRect>                              m_itemRects;
     wxRect                                           m_btnProjectRect;
     wxRect                                           m_btnPropsRect;
+    wxRect                                           m_btnAccountRect;
+    wxString                                         m_accountLabel;
     int                                              m_hoverIdx;
     int                                              m_openIdx;
-    int                                              m_hoverQuickBtn; // 0=none, 1=projectTree, 2=properties
+    int                                              m_hoverQuickBtn; // 0=none, 1=projectTree, 2=properties, 3=account
     bool                                             m_isEditorActive;
     bool                                             m_projectTreeVisible;
     bool                                             m_propertiesVisible;
     std::function<void()>                            m_onToggleProjectTree;
     std::function<void()>                            m_onToggleProperties;
+    std::function<void( const wxPoint& )>            m_onAccountClick;
     std::function<void( wxFrame*, const wxString& )> m_onMenuCommand;
     std::function<void()>                            m_onRestoreFocus;
 
@@ -305,12 +320,24 @@ private:
 
         m_btnProjectRect = wxRect();
         m_btnPropsRect   = wxRect();
+        m_btnAccountRect = wxRect();
 
         int rightEdge = sz.x - FromDIP( 8 );
         const int btnPadX = FromDIP( 10 );
         const int btnH    = sz.y - FromDIP( 6 );
         const int btnY    = FromDIP( 3 );
 
+        // 1. 最右侧：当前登录账号胶囊按钮（点击弹出账号状态与退出登录菜单）
+        if( !m_accountLabel.IsEmpty() )
+        {
+            wxSize atsz = dc.GetTextExtent( m_accountLabel );
+            int    bw   = atsz.x + btnPadX * 2;
+            m_btnAccountRect = wxRect( rightEdge - bw, btnY, bw, btnH );
+            DrawQuickToggleButton( dc, m_btnAccountRect, m_accountLabel, true, m_hoverQuickBtn == 3 );
+            rightEdge = m_btnAccountRect.x - FromDIP( 8 );
+        }
+
+        // 2. 属性栏开关
         if( m_isEditorActive )
         {
             wxString propsTxt = m_propertiesVisible
@@ -323,6 +350,7 @@ private:
             rightEdge = m_btnPropsRect.x - FromDIP( 6 );
         }
 
+        // 3. 工程栏开关
         {
             wxString prjTxt = m_projectTreeVisible
                     ? wxString::FromUTF8( "隐藏工程栏" )
@@ -409,6 +437,8 @@ private:
             return 1;
         if( !m_btnPropsRect.IsEmpty() && m_btnPropsRect.Contains( aPt ) )
             return 2;
+        if( !m_btnAccountRect.IsEmpty() && m_btnAccountRect.Contains( aPt ) )
+            return 3;
         return 0;
     }
 
@@ -453,6 +483,11 @@ private:
             m_onToggleProperties();
             if( m_onRestoreFocus )
                 m_onRestoreFocus();
+            return;
+        }
+        if( qbtn == 3 && m_onAccountClick )
+        {
+            m_onAccountClick( wxPoint( m_btnAccountRect.x, m_btnAccountRect.GetBottom() + 2 ) );
             return;
         }
 
@@ -796,7 +831,8 @@ static LRESULT CALLBACK LantuEmbeddedChildWndProc( HWND aHwnd, UINT aMsg, WPARAM
  * 单窗口标签调度与空间布局优化中心：
  * 1. 自动收纳原理图 / PCB / 3D 查看器 / 符号与封装编辑器为顶部标签页；
  * 2. 通过 wxEventFilter 全局接管 Alt+3 与工具栏/菜单/工程树跨标签跳转，解决重复按 Alt+3 不跳转问题；
- * 3. 切页/关页后异步恢复画布键盘焦点，保证快捷键 100% 持续可用。
+ * 3. 顶部账号胶囊菜单，支持查看当前绑定信息及安全退出/切换账号（未重新登录自动退出软件）；
+ * 4. 切页/关页后异步恢复画布键盘焦点，保证快捷键 100% 持续可用。
  */
 class LANTU_TAB_COORDINATOR : public wxEvtHandler, public wxEventFilter
 {
@@ -822,9 +858,11 @@ public:
             m_menuBar->SetCallbacks(
                     [this]() { ToggleProjectTree(); },
                     [this]() { ToggleActivePropertiesPane(); },
+                    [this]( const wxPoint& aPos ) { ShowAccountMenu( aPos ); },
                     [this]( wxFrame* aFromFrame, const wxString& aLabel ) { HandleProxyMenuCommand( aFromFrame, aLabel ); },
                     [this]() { ScheduleFocusActiveTab(); } );
             m_menuBar->SetTargetFrame( m_manager, false );
+            RefreshAccountDisplay();
         }
 
         wxEvtHandler::AddFilter( this );
@@ -842,6 +880,100 @@ public:
     ~LANTU_TAB_COORDINATOR() override
     {
         Shutdown();
+    }
+
+    void RefreshAccountDisplay()
+    {
+        if( !m_menuBar )
+            return;
+
+        if( !LANTU_AUTH_MANAGER::Instance().IsLoggedIn() )
+        {
+            m_menuBar->SetAccountLabel( wxString::FromUTF8( "未登录" ) );
+            return;
+        }
+
+        const LANTU_USER_INFO& u = LANTU_AUTH_MANAGER::Instance().GetSession().user;
+        wxString display = u.nickname;
+        if( display.IsEmpty() )
+            display = u.phone;
+        if( display.IsEmpty() )
+            display = u.username;
+        if( display.IsEmpty() )
+            display = wxString::FromUTF8( "蓝兔用户" );
+
+        m_menuBar->SetAccountLabel( display + wxString::FromUTF8( " ▾" ) );
+    }
+
+    void ShowAccountMenu( const wxPoint& aMenuBarPos )
+    {
+        if( m_shuttingDown || !m_menuBar || !m_manager )
+            return;
+
+        constexpr int ID_INFO_ACCOUNT   = 26910;
+        constexpr int ID_INFO_WX        = 26911;
+        constexpr int ID_SWITCH_ACCOUNT = 26912;
+
+        const LANTU_USER_INFO& u = LANTU_AUTH_MANAGER::Instance().GetSession().user;
+        wxString userSummary = u.nickname.IsEmpty() ? u.username : u.nickname;
+        if( !u.phone.IsEmpty() )
+            userSummary += wxString::Format( wxS( " (%s)" ), u.phone );
+
+        wxMenu menu;
+        wxMenuItem* accItem = menu.Append( ID_INFO_ACCOUNT,
+                                           wxString::FromUTF8( "当前账号：" ) + userSummary );
+        accItem->Enable( false );
+
+        wxMenuItem* wxItem = menu.Append(
+                ID_INFO_WX,
+                u.wxBound ? wxString::FromUTF8( "微信绑定：已绑定（14 天免登有效）" )
+                          : wxString::FromUTF8( "微信绑定：未绑定（14 天免登有效）" ) );
+        wxItem->Enable( false );
+
+        menu.AppendSeparator();
+        menu.Append( ID_SWITCH_ACCOUNT, wxString::FromUTF8( "切换账号 / 退出登录..." ) );
+
+        menu.Bind( wxEVT_MENU,
+                   [this]( wxCommandEvent& )
+                   {
+                       if( m_manager )
+                           m_manager->CallAfter( [this]() { HandleLogoutAndRelogin(); } );
+                   },
+                   ID_SWITCH_ACCOUNT );
+
+        m_menuBar->PopupMenu( &menu, aMenuBarPos );
+        ScheduleFocusActiveTab();
+    }
+
+    void HandleLogoutAndRelogin()
+    {
+        if( m_shuttingDown || !m_manager )
+            return;
+
+        wxMessageDialog confirm(
+                m_manager,
+                wxString::FromUTF8( "确定要退出当前账号吗？\n若当前有未保存的工程，系统将先提示保存。" ),
+                wxString::FromUTF8( "退出登录 — LantuEDA" ),
+                wxYES_NO | wxICON_QUESTION );
+        confirm.SetYesNoLabels( wxString::FromUTF8( "退出登录" ), wxString::FromUTF8( "取消" ) );
+
+        if( confirm.ShowModal() != wxID_YES )
+            return;
+
+        if( !m_manager->CloseProject( true ) )
+            return;
+
+        LANTU_AUTH_MANAGER::Instance().Logout();
+        RefreshAccountDisplay();
+
+        if( !LANTU_AUTH_MANAGER::Instance().EnsureAuthenticated( m_manager ) )
+        {
+            m_manager->Close( true );
+            return;
+        }
+
+        RefreshAccountDisplay();
+        SyncChromeToActiveTab();
     }
 
     void SetLeftToolbar( wxWindow* aLeftToolbar )
