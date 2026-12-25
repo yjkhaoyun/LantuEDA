@@ -109,6 +109,10 @@
 #include <kiplatform/io.h>
 #include <kiplatform/secrets.h>
 
+#ifdef __WXMSW__
+#include <wx/msw/wrapwin.h>
+#endif
+
 
 /* Note about the project tree build process:
  * Building the project tree can be *very* long if there are a lot of subdirectories in the
@@ -384,7 +388,8 @@ END_EVENT_TABLE()
 wxDECLARE_EVENT( UPDATE_ICONS, wxCommandEvent );
 
 PROJECT_TREE_PANE::PROJECT_TREE_PANE( KICAD_MANAGER_FRAME* parent ) :
-        wxSashLayoutWindow( parent, ID_LEFT_FRAME, wxDefaultPosition, wxDefaultSize, wxNO_BORDER | wxTAB_TRAVERSAL ),
+        wxSashLayoutWindow( parent, ID_LEFT_FRAME, wxDefaultPosition, wxDefaultSize,
+                            wxNO_BORDER | wxTAB_TRAVERSAL | wxCLIP_CHILDREN | wxFULL_REPAINT_ON_RESIZE ),
         m_cloudAlive( std::make_shared<std::atomic<bool>>( true ) )
 {
     m_Parent = parent;
@@ -403,6 +408,20 @@ PROJECT_TREE_PANE::PROJECT_TREE_PANE( KICAD_MANAGER_FRAME* parent ) :
           wxSysColourChangedEventHandler( PROJECT_TREE_PANE::onThemeChanged ), this );
 
     Bind( wxEVT_SIZE, &PROJECT_TREE_PANE::onPaneSize, this );
+    Bind( wxEVT_MOVE,
+          [this]( wxMoveEvent& aEvt )
+          {
+              Refresh( true );
+#ifdef __WXMSW__
+              HWND hwnd = reinterpret_cast<HWND>( GetHWND() );
+              if( hwnd && ::IsWindow( hwnd ) )
+              {
+                  ::RedrawWindow( hwnd, nullptr, nullptr,
+                                  RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW );
+              }
+#endif
+              aEvt.Skip();
+          } );
 
     m_gitSyncTimer.SetOwner( this );
     m_gitStatusTimer.SetOwner( this );

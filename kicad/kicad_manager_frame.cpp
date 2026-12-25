@@ -1128,6 +1128,25 @@ public:
             m_menuBar->Refresh();
     }
 
+    void ForceRepaintProjectTree()
+    {
+        if( m_shuttingDown || !m_projectTreePane || !m_projectTreePane->IsShown() )
+            return;
+
+        m_projectTreePane->Layout();
+        m_projectTreePane->Refresh( true );
+#ifdef __WXMSW__
+        HWND treeHwnd = reinterpret_cast<HWND>( m_projectTreePane->GetHWND() );
+        if( treeHwnd && ::IsWindow( treeHwnd ) )
+        {
+            ::RedrawWindow( treeHwnd, nullptr, nullptr,
+                            RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW );
+        }
+#else
+        m_projectTreePane->Update();
+#endif
+    }
+
     wxFrame* GetActiveEmbeddedFrame() const
     {
         if( !m_notebook )
@@ -1156,6 +1175,7 @@ public:
             pane.Show( !pane.IsShown() );
             m_auiMgr->Update();
             SyncActiveTabSize();
+            ForceRepaintProjectTree();
             SyncChromeToActiveTab();
         }
     }
@@ -1197,14 +1217,16 @@ public:
         bool     isEditorTab  = ( activeEditor != nullptr );
         wxFrame* menuTarget   = isEditorTab ? activeEditor : static_cast<wxFrame*>( m_manager );
 
-        bool needAuiUpdate = false;
+        bool needAuiUpdate          = false;
+        bool needProjectTreeRepaint = false;
         if( m_auiMgr && m_leftToolbar )
         {
             wxAuiPaneInfo& tbPane = m_auiMgr->GetPane( m_leftToolbar );
             if( tbPane.IsOk() && tbPane.IsShown() == isEditorTab )
             {
                 tbPane.Show( !isEditorTab );
-                needAuiUpdate = true;
+                needAuiUpdate          = true;
+                needProjectTreeRepaint = true;
             }
         }
 
@@ -1214,6 +1236,7 @@ public:
             {
                 sb->Show( !isEditorTab );
                 m_manager->SendSizeEvent();
+                needProjectTreeRepaint = true;
             }
         }
 
@@ -1221,6 +1244,20 @@ public:
         {
             m_auiMgr->Update();
             SyncActiveTabSize();
+        }
+
+        if( needProjectTreeRepaint )
+        {
+            ForceRepaintProjectTree();
+
+            if( m_manager )
+            {
+                m_manager->CallAfter( [this]()
+                {
+                    if( !m_shuttingDown )
+                        ForceRepaintProjectTree();
+                } );
+            }
         }
 
         if( m_menuBar )
