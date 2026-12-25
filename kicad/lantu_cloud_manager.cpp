@@ -1,5 +1,6 @@
 /*
  * LantuEDA Cloud Project Sync & Workspace Manager Implementation
+ * Self-contained JSON parser/builder to avoid MSVC LNK2005 conflicts with kicommon.dll.
  */
 
 #include "lantu_cloud_manager.h"
@@ -7,14 +8,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
-
-#include <nlohmann/json.hpp>
+#include <unordered_map>
 
 #include <wx/dir.h>
 #include <wx/filefn.h>
@@ -191,32 +192,389 @@ private:
     }
 };
 
-wxString JsonGetWxStr( const nlohmann::json& aObj, const char* aKey, const wxString& aDef = wxEmptyString )
+// ============================================================================
+// Lightweight self-contained JSON parser & escaper
+// ============================================================================
+struct CloudJson
 {
-    if( !aObj.is_object() || !aObj.contains( aKey ) || aObj[aKey].is_null() )
-        return aDef;
-    if( aObj[aKey].is_string() )
-        return wxString::FromUTF8( aObj[aKey].get<std::string>().c_str() );
-    return aDef;
+    enum class Type { Null, Bool, Number, String, Object, Array };
+
+    Type                                       type    = Type::Null;
+    bool                                       boolVal = false;
+    double                                     numVal  = 0.0;
+    int64_t                                    intVal  = 0;
+    std::string                                strVal;
+    std::unordered_map<std::string, CloudJson> objVal;
+    std::vector<CloudJson>                     arrVal;
+
+    bool IsObject() const { return type == Type::Object; }
+    bool IsArray() const { return type == Type::Array; }
+    bool Has( const std::string& aKey ) const { return IsObject() && objVal.count( aKey ) > 0; }
+
+    std::string GetString( const std::string& aKey, const std::string& aDef = "" ) const
+    {
+        if( !Has( aKey ) )
+            return aDef;
+        const CloudJson& v = objVal.at( aKey );
+        return v.type == Type::String ? v.strVal : aDef;
+    }
+
+    int64_t GetInt64( const std::string& aKey, int64_t aDef = 0 ) const
+    {
+        if( !Has( aKey ) )
+            return aDef;
+        const CloudJson& v = objVal.at( aKey );
+        return v.type == Type::Number ? v.intVal : aDef;
+    }
+
+    bool GetBool( const std::string& aKey, bool aDef = false ) const
+    {
+        if( !Has( aKey ) )
+            return aDef;
+        const CloudJson& v = objVal.at( aKey );
+        return v.type == Type::Bool ? v.boolVal : aDef;
+    }
+
+    const CloudJson* GetObject( const std::string& aKey ) const
+    {
+        if( !Has( aKey ) )
+            return nullptr;
+        const CloudJson& v = objVal.at( aKey );
+        return v.type == Type::Object ? &v : nullptr;
+    }
+
+    const CloudJson* GetArray( const std::string& aKey ) const
+    {
+        if( !Has( aKey ) )
+            return nullptr;
+        const CloudJson& v = objVal.at( aKey );
+        return v.type == Type::Array ? &v : nullptr;
+    }
+};
+
+class CloudJsonParser
+{
+public:
+    explicit CloudJsonParser( const std::string& aText ) : m_s( aText ), m_pos( 0 ) {}
+
+    bool Parse( CloudJson& aOut )
+    {
+        skipWs();
+        if( !parseValue( aOut ) )
+            return false;
+        skipWs();
+        return true;
+    }
+
+private:
+    const std::string& m_s;
+    size_t             m_pos;
+
+    void skipWs()
+    {
+        while( m_pos < m_s.size() && std::isspace( static_cast<unsigned char>( m_s[m_pos] ) ) )
+            ++m_pos;
+    }
+
+    static void appendUtf8( std::string& aOut, uint32_t aCp )
+    {
+        if( aCp <= 0x7F )
+        {
+            aOut.push_back( static_cast<char>( aCp ) );
+        }
+        else if( aCp <= 0x7FF )
+        {
+            aOut.push_back( static_cast<char>( 0xC0 | ( aCp >> 6 ) ) );
+            aOut.push_back( static_cast<char>( 0x80 | ( aCp & 0x3F ) ) );
+        }
+        else if( aCp <= 0xFFFF )
+        {
+            aOut.push_back( static_cast<char>( 0xE0 | ( aCp >> 12 ) ) );
+            aOut.push_back( static_cast<char>( 0x80 | ( ( aCp >> 6 ) & 0x3F ) ) );
+            aOut.push_back( static_cast<char>( 0x80 | ( aCp & 0x3F ) ) );
+        }
+        else if( aCp <= 0x10FFFF )
+        {
+            aOut.push_back( static_cast<char>( 0xF0 | ( aCp >> 18 ) ) );
+            aOut.push_back( static_cast<char>( 0x80 | ( ( aCp >> 12 ) & 0x3F ) ) );
+            aOut.push_back( static_cast<char>( 0x80 | ( ( aCp >> 6 ) & 0x3F ) ) );
+            aOut.push_back( static_cast<char>( 0x80 | ( aCp & 0x3F ) ) );
+        }
+    }
+
+    bool parseHex4( uint32_t& aOut )
+    {
+        if( m_pos + 4 > m_s.size() )
+            return false;
+        uint32_t val = 0;
+        for( int i = 0; i < 4; ++i )
+        {
+            char c = m_s[m_pos++];
+            val <<= 4;
+            if( c >= '0' && c <= '9' )
+                val |= static_cast<uint32_t>( c - '0' );
+            else if( c >= 'a' && c <= 'f' )
+                val |= static_cast<uint32_t>( c - 'a' + 10 );
+            else if( c >= 'A' && c <= 'F' )
+                val |= static_cast<uint32_t>( c - 'A' + 10 );
+            else
+                return false;
+        }
+        aOut = val;
+        return true;
+    }
+
+    bool parseString( std::string& aOut )
+    {
+        if( m_pos >= m_s.size() || m_s[m_pos] != '"' )
+            return false;
+        ++m_pos;
+        aOut.clear();
+        while( m_pos < m_s.size() )
+        {
+            char c = m_s[m_pos++];
+            if( c == '"' )
+                return true;
+            if( c == '\\' )
+            {
+                if( m_pos >= m_s.size() )
+                    return false;
+                char esc = m_s[m_pos++];
+                switch( esc )
+                {
+                case '"':  aOut.push_back( '"' );  break;
+                case '\\': aOut.push_back( '\\' ); break;
+                case '/':  aOut.push_back( '/' );  break;
+                case 'b':  aOut.push_back( '\b' ); break;
+                case 'f':  aOut.push_back( '\f' ); break;
+                case 'n':  aOut.push_back( '\n' ); break;
+                case 'r':  aOut.push_back( '\r' ); break;
+                case 't':  aOut.push_back( '\t' ); break;
+                case 'u':
+                {
+                    uint32_t cp = 0;
+                    if( !parseHex4( cp ) )
+                        return false;
+                    if( cp >= 0xD800 && cp <= 0xDBFF && m_pos + 2 <= m_s.size()
+                        && m_s[m_pos] == '\\' && m_s[m_pos + 1] == 'u' )
+                    {
+                        m_pos += 2;
+                        uint32_t low = 0;
+                        if( !parseHex4( low ) )
+                            return false;
+                        cp = 0x10000 + ( ( ( cp - 0xD800 ) << 10 ) | ( low - 0xDC00 ) );
+                    }
+                    appendUtf8( aOut, cp );
+                    break;
+                }
+                default:
+                    aOut.push_back( esc );
+                    break;
+                }
+            }
+            else
+            {
+                aOut.push_back( c );
+            }
+        }
+        return false;
+    }
+
+    bool parseValue( CloudJson& aOut )
+    {
+        skipWs();
+        if( m_pos >= m_s.size() )
+            return false;
+
+        char c = m_s[m_pos];
+        if( c == '{' )
+            return parseObject( aOut );
+        if( c == '[' )
+            return parseArray( aOut );
+        if( c == '"' )
+        {
+            aOut.type = CloudJson::Type::String;
+            return parseString( aOut.strVal );
+        }
+        if( c == 't' && m_s.compare( m_pos, 4, "true" ) == 0 )
+        {
+            aOut.type    = CloudJson::Type::Bool;
+            aOut.boolVal = true;
+            m_pos += 4;
+            return true;
+        }
+        if( c == 'f' && m_s.compare( m_pos, 5, "false" ) == 0 )
+        {
+            aOut.type    = CloudJson::Type::Bool;
+            aOut.boolVal = false;
+            m_pos += 5;
+            return true;
+        }
+        if( c == 'n' && m_s.compare( m_pos, 4, "null" ) == 0 )
+        {
+            aOut.type = CloudJson::Type::Null;
+            m_pos += 4;
+            return true;
+        }
+        if( c == '-' || std::isdigit( static_cast<unsigned char>( c ) ) )
+            return parseNumber( aOut );
+
+        return false;
+    }
+
+    bool parseNumber( CloudJson& aOut )
+    {
+        size_t start = m_pos;
+        if( m_s[m_pos] == '-' )
+            ++m_pos;
+        while( m_pos < m_s.size() && std::isdigit( static_cast<unsigned char>( m_s[m_pos] ) ) )
+            ++m_pos;
+        bool isFloat = false;
+        if( m_pos < m_s.size() && m_s[m_pos] == '.' )
+        {
+            isFloat = true;
+            ++m_pos;
+            while( m_pos < m_s.size() && std::isdigit( static_cast<unsigned char>( m_s[m_pos] ) ) )
+                ++m_pos;
+        }
+        if( m_pos < m_s.size() && ( m_s[m_pos] == 'e' || m_s[m_pos] == 'E' ) )
+        {
+            isFloat = true;
+            ++m_pos;
+            if( m_pos < m_s.size() && ( m_s[m_pos] == '+' || m_s[m_pos] == '-' ) )
+                ++m_pos;
+            while( m_pos < m_s.size() && std::isdigit( static_cast<unsigned char>( m_s[m_pos] ) ) )
+                ++m_pos;
+        }
+
+        std::string numStr = m_s.substr( start, m_pos - start );
+        aOut.type = CloudJson::Type::Number;
+        try
+        {
+            aOut.numVal = std::stod( numStr );
+            aOut.intVal = isFloat ? static_cast<int64_t>( aOut.numVal ) : std::stoll( numStr );
+        }
+        catch( ... )
+        {
+            return false;
+        }
+        return true;
+    }
+
+    bool parseObject( CloudJson& aOut )
+    {
+        aOut.type = CloudJson::Type::Object;
+        aOut.objVal.clear();
+        ++m_pos; // '{'
+        skipWs();
+        if( m_pos < m_s.size() && m_s[m_pos] == '}' )
+        {
+            ++m_pos;
+            return true;
+        }
+        while( m_pos < m_s.size() )
+        {
+            skipWs();
+            std::string key;
+            if( !parseString( key ) )
+                return false;
+            skipWs();
+            if( m_pos >= m_s.size() || m_s[m_pos] != ':' )
+                return false;
+            ++m_pos;
+            CloudJson val;
+            if( !parseValue( val ) )
+                return false;
+            aOut.objVal[key] = std::move( val );
+            skipWs();
+            if( m_pos < m_s.size() && m_s[m_pos] == ',' )
+            {
+                ++m_pos;
+                continue;
+            }
+            if( m_pos < m_s.size() && m_s[m_pos] == '}' )
+            {
+                ++m_pos;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    bool parseArray( CloudJson& aOut )
+    {
+        aOut.type = CloudJson::Type::Array;
+        aOut.arrVal.clear();
+        ++m_pos; // '['
+        skipWs();
+        if( m_pos < m_s.size() && m_s[m_pos] == ']' )
+        {
+            ++m_pos;
+            return true;
+        }
+        while( m_pos < m_s.size() )
+        {
+            CloudJson elem;
+            if( !parseValue( elem ) )
+                return false;
+            aOut.arrVal.push_back( std::move( elem ) );
+            skipWs();
+            if( m_pos < m_s.size() && m_s[m_pos] == ',' )
+            {
+                ++m_pos;
+                continue;
+            }
+            if( m_pos < m_s.size() && m_s[m_pos] == ']' )
+            {
+                ++m_pos;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+};
+
+std::string EscapeJson( const std::string& aStr )
+{
+    std::string out;
+    out.reserve( aStr.size() + 8 );
+    for( unsigned char c : aStr )
+    {
+        switch( c )
+        {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b";  break;
+        case '\f': out += "\\f";  break;
+        case '\n': out += "\\n";  break;
+        case '\r': out += "\\r";  break;
+        case '\t': out += "\\t";  break;
+        default:
+            if( c < 0x20 )
+            {
+                char buf[8];
+                std::snprintf( buf, sizeof( buf ), "\\u%04x", c );
+                out += buf;
+            }
+            else
+            {
+                out.push_back( static_cast<char>( c ) );
+            }
+            break;
+        }
+    }
+    return out;
 }
 
-int64_t JsonGetInt64( const nlohmann::json& aObj, const char* aKey, int64_t aDef = 0 )
+wxString JsonGetWxStr( const CloudJson& aObj, const char* aKey, const wxString& aDef = wxEmptyString )
 {
-    if( !aObj.is_object() || !aObj.contains( aKey ) || aObj[aKey].is_null() )
+    if( !aObj.Has( aKey ) )
         return aDef;
-    if( aObj[aKey].is_number_integer() )
-        return aObj[aKey].get<int64_t>();
-    if( aObj[aKey].is_number_float() )
-        return static_cast<int64_t>( aObj[aKey].get<double>() );
-    return aDef;
-}
-
-bool JsonGetBool( const nlohmann::json& aObj, const char* aKey, bool aDef = false )
-{
-    if( !aObj.is_object() || !aObj.contains( aKey ) || aObj[aKey].is_null() )
-        return aDef;
-    if( aObj[aKey].is_boolean() )
-        return aObj[aKey].get<bool>();
+    const CloudJson& v = aObj.objVal.at( aKey );
+    if( v.type == CloudJson::Type::String )
+        return wxString::FromUTF8( v.strVal.c_str() );
     return aDef;
 }
 
@@ -225,17 +583,14 @@ wxString ExtractServerError( const LANTU_HTTP_RESULT& aRes, const wxString& aFal
     if( !aRes.error.IsEmpty() )
         return aRes.error;
 
-    try
+    CloudJson j;
+    if( CloudJsonParser( aRes.body ).Parse( j ) && j.IsObject() )
     {
-        auto j = nlohmann::json::parse( aRes.body );
         wxString err = JsonGetWxStr( j, "error" );
         if( err.IsEmpty() )
             err = JsonGetWxStr( j, "message" );
         if( !err.IsEmpty() )
             return err;
-    }
-    catch( ... )
-    {
     }
 
     if( aRes.statusCode == 401 )
@@ -244,19 +599,19 @@ wxString ExtractServerError( const LANTU_HTTP_RESULT& aRes, const wxString& aFal
     return aFallback;
 }
 
-LANTU_CLOUD_PROJECT ParseProjectDto( const nlohmann::json& aObj )
+LANTU_CLOUD_PROJECT ParseProjectDto( const CloudJson& aObj )
 {
     LANTU_CLOUD_PROJECT p;
-    p.id           = JsonGetInt64( aObj, "id", 0 );
+    p.id           = aObj.GetInt64( "id", 0 );
     p.projectUuid  = JsonGetWxStr( aObj, "projectUuid" );
     p.projectName  = JsonGetWxStr( aObj, "projectName" );
     p.description  = JsonGetWxStr( aObj, "description" );
-    p.layers       = static_cast<int>( JsonGetInt64( aObj, "layers", 2 ) );
+    p.layers       = static_cast<int>( aObj.GetInt64( "layers", 2 ) );
     p.boardSize    = JsonGetWxStr( aObj, "boardSize" );
-    p.version      = static_cast<int>( JsonGetInt64( aObj, "version", 0 ) );
-    p.fileSize     = JsonGetInt64( aObj, "fileSize", 0 );
+    p.version      = static_cast<int>( aObj.GetInt64( "version", 0 ) );
+    p.fileSize     = aObj.GetInt64( "fileSize", 0 );
     p.fileMd5      = JsonGetWxStr( aObj, "fileMd5" );
-    p.hasCloudFile = JsonGetBool( aObj, "hasCloudFile", false );
+    p.hasCloudFile = aObj.GetBool( "hasCloudFile", false );
     p.lastSyncTime = JsonGetWxStr( aObj, "lastSyncTime" );
     p.createTime   = JsonGetWxStr( aObj, "createTime" );
     p.updateTime   = JsonGetWxStr( aObj, "updateTime" );
@@ -370,21 +725,17 @@ bool LANTU_CLOUD_MANAGER::ReadProjectMeta( const wxString& aProjectDir, LANTU_CL
     if( !ifs.is_open() )
         return false;
 
-    try
-    {
-        nlohmann::json j;
-        ifs >> j;
-        aOutMeta.userId        = JsonGetInt64( j, "userId", 0 );
-        aOutMeta.projectUuid   = JsonGetWxStr( j, "projectUuid" );
-        aOutMeta.projectName   = JsonGetWxStr( j, "projectName" );
-        aOutMeta.syncedVersion = static_cast<int>( JsonGetInt64( j, "syncedVersion", 0 ) );
-        aOutMeta.syncedMd5     = JsonGetWxStr( j, "syncedMd5" );
-        return aOutMeta.IsValid();
-    }
-    catch( ... )
-    {
+    std::string raw( ( std::istreambuf_iterator<char>( ifs ) ), std::istreambuf_iterator<char>() );
+    CloudJson   j;
+    if( !CloudJsonParser( raw ).Parse( j ) || !j.IsObject() )
         return false;
-    }
+
+    aOutMeta.userId        = j.GetInt64( "userId", 0 );
+    aOutMeta.projectUuid   = JsonGetWxStr( j, "projectUuid" );
+    aOutMeta.projectName   = JsonGetWxStr( j, "projectName" );
+    aOutMeta.syncedVersion = static_cast<int>( j.GetInt64( "syncedVersion", 0 ) );
+    aOutMeta.syncedMd5     = JsonGetWxStr( j, "syncedMd5" );
+    return aOutMeta.IsValid();
 }
 
 
@@ -398,19 +749,19 @@ bool LANTU_CLOUD_MANAGER::WriteProjectMeta( const wxString& aProjectDir, const L
 
     wxFileName metaFn( aProjectDir, wxString::FromUTF8( kCloudMetaFileName ) );
 
-    nlohmann::json j;
-    j["userId"]        = aMeta.userId;
-    j["projectUuid"]   = std::string( aMeta.projectUuid.ToUTF8().data() );
-    j["projectName"]   = std::string( aMeta.projectName.ToUTF8().data() );
-    j["syncedVersion"] = aMeta.syncedVersion;
-    j["syncedMd5"]     = std::string( aMeta.syncedMd5.ToUTF8().data() );
+    std::string serialized = "{\n";
+    serialized += "  \"userId\": " + std::to_string( aMeta.userId ) + ",\n";
+    serialized += "  \"projectUuid\": \"" + EscapeJson( aMeta.projectUuid.ToUTF8().data() ) + "\",\n";
+    serialized += "  \"projectName\": \"" + EscapeJson( aMeta.projectName.ToUTF8().data() ) + "\",\n";
+    serialized += "  \"syncedVersion\": " + std::to_string( aMeta.syncedVersion ) + ",\n";
+    serialized += "  \"syncedMd5\": \"" + EscapeJson( aMeta.syncedMd5.ToUTF8().data() ) + "\"\n";
+    serialized += "}\n";
 
     std::filesystem::path fsPath( metaFn.GetFullPath().ToStdWstring() );
     std::ofstream         ofs( fsPath, std::ios::binary | std::ios::trunc );
     if( !ofs.is_open() )
         return false;
 
-    std::string serialized = j.dump( 2 );
     ofs.write( serialized.data(), static_cast<std::streamsize>( serialized.size() ) );
     return ofs.good();
 }
@@ -460,24 +811,22 @@ bool LANTU_CLOUD_MANAGER::FetchProjectList( std::vector<LANTU_CLOUD_PROJECT>& aO
         return false;
     }
 
-    try
-    {
-        auto root = nlohmann::json::parse( res.body );
-        if( root.contains( "projects" ) && root["projects"].is_array() )
-        {
-            for( const auto& item : root["projects"] )
-            {
-                if( item.is_object() )
-                    aOutList.push_back( ParseProjectDto( item ) );
-            }
-        }
-        return true;
-    }
-    catch( ... )
+    CloudJson root;
+    if( !CloudJsonParser( res.body ).Parse( root ) || !root.IsObject() )
     {
         aOutError = wxString::FromUTF8( "解析云端项目列表响应失败" );
         return false;
     }
+
+    if( const CloudJson* arr = root.GetArray( "projects" ) )
+    {
+        for( const CloudJson& item : arr->arrVal )
+        {
+            if( item.IsObject() )
+                aOutList.push_back( ParseProjectDto( item ) );
+        }
+    }
+    return true;
 }
 
 
@@ -491,15 +840,16 @@ bool LANTU_CLOUD_MANAGER::CreateCloudProject( const wxString& aProjectName,
     if( !ValidateProjectName( aProjectName, aOutError ) )
         return false;
 
-    nlohmann::json payload;
-    payload["projectName"] = std::string( aProjectName.Strip( wxString::both ).ToUTF8().data() );
-    payload["description"] = std::string( aDescription.Strip( wxString::both ).ToUTF8().data() );
-    payload["layers"]      = aLayers > 0 ? aLayers : 2;
+    std::string payload = "{";
+    payload += "\"projectName\":\"" + EscapeJson( aProjectName.Strip( wxString::both ).ToUTF8().data() ) + "\",";
+    payload += "\"description\":\"" + EscapeJson( aDescription.Strip( wxString::both ).ToUTF8().data() ) + "\",";
+    payload += "\"layers\":" + std::to_string( aLayers > 0 ? aLayers : 2 );
+    payload += "}";
 
     std::string url = std::string( LANTU_AUTH_MANAGER::Instance().GetApiBaseUrl().ToUTF8().data() )
                       + "/api/eda/projects/create";
     LANTU_HTTP_RESULT res = LANTU_AUTH_MANAGER::Instance().HttpRequest(
-            "POST", url, payload.dump(), "application/json; charset=utf-8", true );
+            "POST", url, payload, "application/json; charset=utf-8", true );
 
     if( !res.Ok() )
     {
@@ -507,22 +857,20 @@ bool LANTU_CLOUD_MANAGER::CreateCloudProject( const wxString& aProjectName,
         return false;
     }
 
-    try
-    {
-        auto root   = nlohmann::json::parse( res.body );
-        aOutProject = ParseProjectDto( root );
-        if( aOutProject.projectUuid.IsEmpty() )
-        {
-            aOutError = wxString::FromUTF8( "服务端未返回有效的项目 UUID" );
-            return false;
-        }
-        return true;
-    }
-    catch( ... )
+    CloudJson root;
+    if( !CloudJsonParser( res.body ).Parse( root ) || !root.IsObject() )
     {
         aOutError = wxString::FromUTF8( "解析新建项目响应失败" );
         return false;
     }
+
+    aOutProject = ParseProjectDto( root );
+    if( aOutProject.projectUuid.IsEmpty() )
+    {
+        aOutError = wxString::FromUTF8( "服务端未返回有效的项目 UUID" );
+        return false;
+    }
+    return true;
 }
 
 
@@ -535,15 +883,15 @@ bool LANTU_CLOUD_MANAGER::RenameCloudProject( const wxString& aProjectUuid,
     if( !ValidateProjectName( aNewName, aOutError ) )
         return false;
 
-    nlohmann::json payload;
-    payload["projectName"] = std::string( aNewName.Strip( wxString::both ).ToUTF8().data() );
+    std::string payload = "{\"projectName\":\""
+                          + EscapeJson( aNewName.Strip( wxString::both ).ToUTF8().data() ) + "\"}";
 
     std::string url = std::string( LANTU_AUTH_MANAGER::Instance().GetApiBaseUrl().ToUTF8().data() )
                       + "/api/eda/projects/"
                       + std::string( aProjectUuid.ToUTF8().data() )
                       + "/rename";
     LANTU_HTTP_RESULT res = LANTU_AUTH_MANAGER::Instance().HttpRequest(
-            "PUT", url, payload.dump(), "application/json; charset=utf-8", true );
+            "PUT", url, payload, "application/json; charset=utf-8", true );
 
     if( !res.Ok() )
     {
@@ -551,25 +899,23 @@ bool LANTU_CLOUD_MANAGER::RenameCloudProject( const wxString& aProjectUuid,
         return false;
     }
 
-    try
-    {
-        aOutProject = ParseProjectDto( nlohmann::json::parse( res.body ) );
-
-        // Update local metadata name if workspace folder exists
-        wxString               projDir = GetProjectDir( aProjectUuid );
-        LANTU_CLOUD_LOCAL_META meta;
-        if( ReadProjectMeta( projDir, meta ) )
-        {
-            meta.projectName = aOutProject.projectName;
-            WriteProjectMeta( projDir, meta );
-        }
-        return true;
-    }
-    catch( ... )
+    CloudJson root;
+    if( !CloudJsonParser( res.body ).Parse( root ) || !root.IsObject() )
     {
         aOutError = wxString::FromUTF8( "解析重命名响应失败" );
         return false;
     }
+
+    aOutProject = ParseProjectDto( root );
+
+    wxString               projDir = GetProjectDir( aProjectUuid );
+    LANTU_CLOUD_LOCAL_META meta;
+    if( ReadProjectMeta( projDir, meta ) )
+    {
+        meta.projectName = aOutProject.projectName;
+        WriteProjectMeta( projDir, meta );
+    }
+    return true;
 }
 
 
@@ -852,32 +1198,24 @@ bool LANTU_CLOUD_MANAGER::DownloadAndPrepareProject( const LANTU_CLOUD_PROJECT& 
         return false;
     }
 
-    bool     hasCloudFile = false;
-    int      remoteVer    = 0;
-    wxString remoteMd5;
-    wxString remoteName   = aProject.projectName;
-    wxString downloadUrl;
-
-    try
-    {
-        auto root    = nlohmann::json::parse( res.body );
-        hasCloudFile = JsonGetBool( root, "hasCloudFile", false );
-        remoteVer    = static_cast<int>( JsonGetInt64( root, "version", 0 ) );
-        remoteMd5    = JsonGetWxStr( root, "fileMd5" );
-        wxString rn  = JsonGetWxStr( root, "projectName" );
-        if( !rn.IsEmpty() )
-            remoteName = rn;
-        downloadUrl  = JsonGetWxStr( root, "downloadUrl" );
-    }
-    catch( ... )
+    CloudJson root;
+    if( !CloudJsonParser( res.body ).Parse( root ) || !root.IsObject() )
     {
         aOutError = wxString::FromUTF8( "解析云端项目下载响应失败" );
         return false;
     }
 
+    bool     hasCloudFile = root.GetBool( "hasCloudFile", false );
+    int      remoteVer    = static_cast<int>( root.GetInt64( "version", 0 ) );
+    wxString remoteMd5    = JsonGetWxStr( root, "fileMd5" );
+    wxString remoteName   = JsonGetWxStr( root, "projectName" );
+    if( remoteName.IsEmpty() )
+        remoteName = aProject.projectName;
+    wxString downloadUrl  = JsonGetWxStr( root, "downloadUrl" );
+
     // 2. 比对本地缓存版本：若本地已是最新且 .kicad_pro 存在，直接秒开免下载
     LANTU_CLOUD_LOCAL_META localMeta;
-    bool                   hasMeta = ReadProjectMeta( projDir, localMeta );
+    bool                   hasMeta     = ReadProjectMeta( projDir, localMeta );
     wxFileName             existingPro = FindOrBuildProjectFile( projDir, remoteName );
 
     if( !hasCloudFile )
@@ -1005,16 +1343,14 @@ bool LANTU_CLOUD_MANAGER::SyncProjectDirToCloud( const wxString& aProjectDir,
     std::string contentMd5 = computeDeterministicMd5( files );
 
     // 3. 向后端申请 OSS 私有上传预签名链接
-    nlohmann::json reqBody;
-    reqBody["fileMd5"] = contentMd5;
-
+    std::string reqBody = "{\"fileMd5\":\"" + EscapeJson( contentMd5 ) + "\"}";
     std::string apiBase = std::string( LANTU_AUTH_MANAGER::Instance().GetApiBaseUrl().ToUTF8().data() );
     std::string uuidStr = std::string( aProjectUuid.ToUTF8().data() );
 
     LANTU_HTTP_RESULT signRes = LANTU_AUTH_MANAGER::Instance().HttpRequest(
             "POST",
             apiBase + "/api/eda/projects/" + uuidStr + "/upload-url",
-            reqBody.dump(),
+            reqBody,
             "application/json; charset=utf-8",
             true );
 
@@ -1024,50 +1360,43 @@ bool LANTU_CLOUD_MANAGER::SyncProjectDirToCloud( const wxString& aProjectDir,
         return false;
     }
 
-    bool        skipUpload = false;
-    std::string uploadUrl;
-    std::string ossObjectKey;
-    int         existingVer = 0;
-    std::vector<std::pair<std::string, std::string>> putHeaders;
-
-    try
-    {
-        auto j      = nlohmann::json::parse( signRes.body );
-        skipUpload  = JsonGetBool( j, "skipUpload", false );
-        existingVer = static_cast<int>( JsonGetInt64( j, "version", 0 ) );
-
-        if( skipUpload )
-        {
-            aOutSkipped    = true;
-            aOutNewVersion = existingVer;
-
-            LANTU_CLOUD_LOCAL_META meta;
-            ReadProjectMeta( aProjectDir, meta );
-            meta.userId        = LANTU_AUTH_MANAGER::Instance().GetSession().user.id;
-            meta.projectUuid   = aProjectUuid;
-            meta.projectName   = aProjectName;
-            meta.syncedVersion = existingVer;
-            meta.syncedMd5     = wxString::FromUTF8( contentMd5.c_str() );
-            WriteProjectMeta( aProjectDir, meta );
-            return true;
-        }
-
-        uploadUrl    = j.value( "uploadUrl", "" );
-        ossObjectKey = j.value( "ossObjectKey", "" );
-
-        if( j.contains( "requiredHeaders" ) && j["requiredHeaders"].is_object() )
-        {
-            for( auto it = j["requiredHeaders"].begin(); it != j["requiredHeaders"].end(); ++it )
-            {
-                if( it.key() != "Content-Type" && it.value().is_string() )
-                    putHeaders.emplace_back( it.key(), it.value().get<std::string>() );
-            }
-        }
-    }
-    catch( ... )
+    CloudJson j;
+    if( !CloudJsonParser( signRes.body ).Parse( j ) || !j.IsObject() )
     {
         aOutError = wxString::FromUTF8( "解析云端上传凭证失败" );
         return false;
+    }
+
+    bool skipUpload  = j.GetBool( "skipUpload", false );
+    int  existingVer = static_cast<int>( j.GetInt64( "version", 0 ) );
+
+    if( skipUpload )
+    {
+        aOutSkipped    = true;
+        aOutNewVersion = existingVer;
+
+        LANTU_CLOUD_LOCAL_META meta;
+        ReadProjectMeta( aProjectDir, meta );
+        meta.userId        = LANTU_AUTH_MANAGER::Instance().GetSession().user.id;
+        meta.projectUuid   = aProjectUuid;
+        meta.projectName   = aProjectName;
+        meta.syncedVersion = existingVer;
+        meta.syncedMd5     = wxString::FromUTF8( contentMd5.c_str() );
+        WriteProjectMeta( aProjectDir, meta );
+        return true;
+    }
+
+    std::string uploadUrl    = j.GetString( "uploadUrl" );
+    std::string ossObjectKey = j.GetString( "ossObjectKey" );
+    std::vector<std::pair<std::string, std::string>> putHeaders;
+
+    if( const CloudJson* reqHdrs = j.GetObject( "requiredHeaders" ) )
+    {
+        for( const auto& kv : reqHdrs->objVal )
+        {
+            if( kv.first != "Content-Type" && kv.second.type == CloudJson::Type::String )
+                putHeaders.emplace_back( kv.first, kv.second.strVal );
+        }
     }
 
     if( uploadUrl.empty() || ossObjectKey.empty() )
@@ -1123,14 +1452,13 @@ bool LANTU_CLOUD_MANAGER::SyncProjectDirToCloud( const wxString& aProjectDir,
     }
 
     // 6. 通知后端 commit：二次锁定私有 ACL 并递增 MySQL 版本号
-    nlohmann::json commitBody;
-    commitBody["ossObjectKey"] = ossObjectKey;
-    commitBody["fileMd5"]      = contentMd5;
+    std::string commitBody = "{\"ossObjectKey\":\"" + EscapeJson( ossObjectKey )
+                             + "\",\"fileMd5\":\"" + EscapeJson( contentMd5 ) + "\"}";
 
     LANTU_HTTP_RESULT commitRes = LANTU_AUTH_MANAGER::Instance().HttpRequest(
             "POST",
             apiBase + "/api/eda/projects/" + uuidStr + "/commit",
-            commitBody.dump(),
+            commitBody,
             "application/json; charset=utf-8",
             true );
 
@@ -1140,15 +1468,10 @@ bool LANTU_CLOUD_MANAGER::SyncProjectDirToCloud( const wxString& aProjectDir,
         return false;
     }
 
-    int newVersion = existingVer + 1;
-    try
-    {
-        auto cj    = nlohmann::json::parse( commitRes.body );
-        newVersion = static_cast<int>( JsonGetInt64( cj, "version", newVersion ) );
-    }
-    catch( ... )
-    {
-    }
+    int       newVersion = existingVer + 1;
+    CloudJson cj;
+    if( CloudJsonParser( commitRes.body ).Parse( cj ) && cj.IsObject() )
+        newVersion = static_cast<int>( cj.GetInt64( "version", newVersion ) );
 
     aOutNewVersion = newVersion;
 
