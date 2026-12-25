@@ -32,6 +32,8 @@
 #include <settings/common_settings.h>
 #include <tool/action_manager.h>
 #include <tool/actions.h>
+#include <pcb_draw_panel_gal.h>
+#include <tool/tool_event.h>
 #include <tool/tool_manager.h>
 #include <tools/pcb_actions.h>
 #include <tools/pcb_selection_tool.h>
@@ -455,28 +457,33 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
 
     placeMenu->Add( autoplaceSubmenu );
 
+    auto startOutlineDraw = [this]( const TOOL_ACTION* aAction )
+    {
+        CallAfter( [this, aAction]()
+        {
+            if( m_toolManager )
+                m_toolManager->DeactivateTool();
+
+            SetActiveLayer( Edge_Cuts );
+
+            if( m_toolManager && aAction )
+            {
+                TOOL_EVENT evt = aAction->MakeEvent();
+                evt.SetHasPosition( false );
+                m_toolManager->ProcessEvent( evt );
+            }
+
+            if( GetCanvas() )
+                GetCanvas()->SetFocus();
+        } );
+    };
+
     placeMenu->Bind( wxEVT_MENU,
-                     [this]( wxCommandEvent& )
-                     {
-                         CallAfter( [this]()
-                         {
-                             SetActiveLayer( Edge_Cuts );
-                             if( m_toolManager )
-                                 m_toolManager->RunAction( PCB_ACTIONS::drawRectangle );
-                         } );
-                     },
+                     [startOutlineDraw]( wxCommandEvent& ) { startOutlineDraw( &PCB_ACTIONS::drawRectangle ); },
                      ID_LANTU_PLACE_OUTLINE_RECT );
 
     placeMenu->Bind( wxEVT_MENU,
-                     [this]( wxCommandEvent& )
-                     {
-                         CallAfter( [this]()
-                         {
-                             SetActiveLayer( Edge_Cuts );
-                             if( m_toolManager )
-                                 m_toolManager->RunAction( PCB_ACTIONS::drawPolygon );
-                         } );
-                     },
+                     [startOutlineDraw]( wxCommandEvent& ) { startOutlineDraw( &PCB_ACTIONS::drawPolygon ); },
                      ID_LANTU_PLACE_OUTLINE_POLY );
 
     //-- Route Menu ----------------------------------------------------------
@@ -519,27 +526,11 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
               ID_LANTU_AUTO_ROUTE );
 
         Bind( wxEVT_MENU,
-              [this]( wxCommandEvent& )
-              {
-                  CallAfter( [this]()
-                  {
-                      SetActiveLayer( Edge_Cuts );
-                      if( m_toolManager )
-                          m_toolManager->RunAction( PCB_ACTIONS::drawRectangle );
-                  } );
-              },
+              [startOutlineDraw]( wxCommandEvent& ) { startOutlineDraw( &PCB_ACTIONS::drawRectangle ); },
               ID_LANTU_PLACE_OUTLINE_RECT );
 
         Bind( wxEVT_MENU,
-              [this]( wxCommandEvent& )
-              {
-                  CallAfter( [this]()
-                  {
-                      SetActiveLayer( Edge_Cuts );
-                      if( m_toolManager )
-                          m_toolManager->RunAction( PCB_ACTIONS::drawPolygon );
-                  } );
-              },
+              [startOutlineDraw]( wxCommandEvent& ) { startOutlineDraw( &PCB_ACTIONS::drawPolygon ); },
               ID_LANTU_PLACE_OUTLINE_POLY );
 
         Bind( wxEVT_DESTROY,

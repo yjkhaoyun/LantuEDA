@@ -49,6 +49,7 @@
 #include <tool/action_toolbar.h>
 #include <tool/actions.h>
 #include <tool/common_tools.h>
+#include <tool/tool_event.h>
 #include <tool/tool_manager.h>
 #include <tool/ui/toolbar_context_menu_registry.h>
 #include <tools/pcb_actions.h>
@@ -511,9 +512,18 @@ void PCB_EDIT_FRAME::configureToolbars()
                            {
                                CallAfter( [this]()
                                {
-                                   SetActiveLayer( Edge_Cuts );
                                    if( m_toolManager )
-                                       m_toolManager->RunAction( PCB_ACTIONS::drawRectangle );
+                                       m_toolManager->DeactivateTool();
+
+                                   SetActiveLayer( Edge_Cuts );
+
+                                   if( m_toolManager )
+                                   {
+                                       TOOL_EVENT evt = PCB_ACTIONS::drawRectangle.MakeEvent();
+                                       evt.SetHasPosition( false );
+                                       m_toolManager->ProcessEvent( evt );
+                                   }
+
                                    if( GetCanvas() )
                                        GetCanvas()->SetFocus();
                                } );
