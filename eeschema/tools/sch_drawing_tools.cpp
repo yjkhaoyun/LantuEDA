@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <kiplatform/ui.h>
@@ -135,97 +136,223 @@ bool SCH_DRAWING_TOOLS::Init()
 }
 
 // ==========================================
-// 🚀 蓝兔智营：内嵌商城对话框类 (商用最终版)
+// 🚀 蓝兔智营：内嵌商城对话框类 (持久化会话缓存版，对标嘉立创 EDA)
 // ==========================================
 class DIALOG_LANTU_MALL : public wxDialog
 {
 public:
-    wxString m_selectedLibId; 
-    wxString m_symbolUrl;     
-    wxString m_fpUrl;         
-    wxString m_fpName;        
+    wxString m_selectedLibId;
+    wxString m_symbolUrl;
+    wxString m_fpUrl;
+    wxString m_fpName;
 
-    DIALOG_LANTU_MALL( wxWindow* parent )
-        : wxDialog( parent, wxID_ANY, _("蓝兔智营 - 云端元器件商城"), wxDefaultPosition, wxSize( 1200, 800 ), wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER | wxMAXIMIZE_BOX )
+    static constexpr const char* kMallUrl = "https://lantubom.com/search?action=select_symbol";
+
+    static DIALOG_LANTU_MALL* GetOrCreate( wxWindow* aParent )
+    {
+        auto& cache = getDialogCache();
+        auto  it    = cache.find( aParent );
+
+        if( it != cache.end() && it->second )
+            return it->second;
+
+        DIALOG_LANTU_MALL* dlg = new DIALOG_LANTU_MALL( aParent );
+        cache[aParent] = dlg;
+        return dlg;
+    }
+
+    explicit DIALOG_LANTU_MALL( wxWindow* parent )
+        : wxDialog( parent, wxID_ANY, wxString::FromUTF8( "蓝兔智营 - 云端元器件商城" ),
+                    wxDefaultPosition, wxSize( 1200, 800 ),
+                    wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER | wxMAXIMIZE_BOX ),
+          m_ownerKey( parent ),
+          m_webView( nullptr ),
+          m_pageLoadFailed( false )
     {
         wxBoxSizer* sizer = new wxBoxSizer( wxVERTICAL );
-        
-        // 1. 先加载空页面，确保注入 LantuEdaBridge 后再跳转，防止前端找不到对象 (严格使用 wxS包裹)
-        m_webView = wxWebView::New( this, wxID_ANY, wxS("about:blank") );
-        
-        if ( m_webView )
+
+        // 1. 先加载空页面，确保注入 LantuEdaBridge 后再跳转，防止前端找不到对象 (严格使用 wxS 包裹)
+        m_webView = wxWebView::New( this, wxID_ANY, wxS( "about:blank" ) );
+
+        if( m_webView )
         {
             sizer->Add( m_webView, 1, wxEXPAND, 0 );
-            
-            // 🌟 开启 F12 开发者工具权限，方便排查前端和通信问题
-            m_webView->EnableAccessToDevTools( true ); 
 
-            m_webView->AddScriptMessageHandler( wxS("LantuEdaBridge") );
+            // 🌟 开启 F12 开发者工具权限，方便排查前端和通信问题
+            m_webView->EnableAccessToDevTools( true );
+
+            m_webView->AddScriptMessageHandler( wxS( "LantuEdaBridge" ) );
             Bind( wxEVT_WEBVIEW_SCRIPT_MESSAGE_RECEIVED, &DIALOG_LANTU_MALL::OnWebMessage, this );
-            
+
             // 拦截新窗口跳转（如数据手册），调用系统默认浏览器打开
             Bind( wxEVT_WEBVIEW_NEWWINDOW, &DIALOG_LANTU_MALL::OnNewWindow, this );
+            Bind( wxEVT_WEBVIEW_LOADED, &DIALOG_LANTU_MALL::OnWebLoaded, this );
+            Bind( wxEVT_WEBVIEW_ERROR, &DIALOG_LANTU_MALL::OnWebError, this );
 
-            // 跳转到真实地址
-            m_webView->LoadURL( wxS("https://lantubom.com/search?action=select_symbol") );
+            // 跳转到真实地址（仅首次打开加载，后续复用保留全部搜索列表与滚动位置）
+            m_webView->LoadURL( wxString::FromUTF8( kMallUrl ) );
         }
+
+        // 关闭时只隐藏不销毁，下次按 A 键秒开并保留上次搜索结果与窗口尺寸
+        Bind( wxEVT_CLOSE_WINDOW, &DIALOG_LANTU_MALL::OnCloseWindow, this );
+        Bind( wxEVT_SHOW, &DIALOG_LANTU_MALL::OnShow, this );
+        Bind( wxEVT_CHAR_HOOK, &DIALOG_LANTU_MALL::OnCharHook, this );
+
         SetSizer( sizer );
         Center();
+    }
+
+    ~DIALOG_LANTU_MALL() override
+    {
+        auto& cache = getDialogCache();
+        auto  it    = cache.find( m_ownerKey );
+
+        if( it != cache.end() && it->second == this )
+            cache.erase( it );
+    }
+
+    void PrepareForReuse()
+    {
+        m_selectedLibId.Clear();
+        m_symbolUrl.Clear();
+        m_fpUrl.Clear();
+        m_fpName.Clear();
+
+        if( m_webView )
+        {
+            wxString curUrl = m_webView->GetCurrentURL();
+            if( m_pageLoadFailed || curUrl.IsEmpty() || curUrl == wxS( "about:blank" ) )
+            {
+                m_pageLoadFailed = false;
+                m_webView->LoadURL( wxString::FromUTF8( kMallUrl ) );
+            }
+        }
     }
 
     void OnWebMessage( wxWebViewEvent& event )
     {
         // 过滤掉非自身消息
-        if ( event.GetMessageHandler() != wxS("LantuEdaBridge") && event.GetMessageHandler() != wxS("") )
+        if( event.GetMessageHandler() != wxS( "LantuEdaBridge" ) && event.GetMessageHandler() != wxS( "" ) )
         {
-            return; 
+            return;
         }
 
         wxString msg = event.GetString();
-        
+
         // 兼容某些内核发来带有两端引号的序列化字符串
-        if (msg.StartsWith(wxS("\"")) && msg.EndsWith(wxS("\""))) {
-            msg = msg.Mid(1, msg.Length() - 2);
-            msg.Replace(wxS("\\\""), wxS("\"")); 
+        if( msg.StartsWith( wxS( "\"" ) ) && msg.EndsWith( wxS( "\"" ) ) )
+        {
+            msg = msg.Mid( 1, msg.Length() - 2 );
+            msg.Replace( wxS( "\\\"" ), wxS( "\"" ) );
         }
 
-        try 
+        try
         {
             auto j = nlohmann::json::parse( msg.ToStdString() );
 
             // 如果被二次序列化成了字符串，优雅地再解析一次
-            if( j.is_string() ) {
+            if( j.is_string() )
+            {
                 j = nlohmann::json::parse( j.get<std::string>() );
             }
 
             // 兼容 Windows WebView2 包装对象
-            if ( j.contains("type") && j["type"] == "LantuEdaBridge" && j.contains("body") )
+            if( j.contains( "type" ) && j["type"] == "LantuEdaBridge" && j.contains( "body" ) )
             {
                 j = nlohmann::json::parse( j["body"].get<std::string>() );
             }
 
-            if ( j.contains("action") && j["action"] == "place_symbol" ) 
+            if( j.contains( "action" ) && j["action"] == "place_symbol" )
             {
                 // 【规范修复】：严格使用 wxString::FromUTF8 解析 std::string 到 wxString，避开隐式转换
-                if( j.contains("lib_id") )  m_selectedLibId = wxString::FromUTF8( j["lib_id"].get<std::string>() );
-                if( j.contains("sym_url") ) m_symbolUrl     = wxString::FromUTF8( j["sym_url"].get<std::string>() );
-                if( j.contains("fp_url") )  m_fpUrl         = wxString::FromUTF8( j["fp_url"].get<std::string>() );
-                if( j.contains("fp_name") ) m_fpName        = wxString::FromUTF8( j["fp_name"].get<std::string>() );
-                
-                EndModal( wxID_OK ); 
+                if( j.contains( "lib_id" ) )
+                    m_selectedLibId = wxString::FromUTF8( j["lib_id"].get<std::string>() );
+                if( j.contains( "sym_url" ) )
+                    m_symbolUrl = wxString::FromUTF8( j["sym_url"].get<std::string>() );
+                if( j.contains( "fp_url" ) )
+                    m_fpUrl = wxString::FromUTF8( j["fp_url"].get<std::string>() );
+                if( j.contains( "fp_name" ) )
+                    m_fpName = wxString::FromUTF8( j["fp_name"].get<std::string>() );
+
+                if( IsModal() )
+                    EndModal( wxID_OK );
+                else
+                    Hide();
             }
-        } 
+        }
         catch( ... ) {}
     }
 
     void OnNewWindow( wxWebViewEvent& event )
     {
         wxLaunchDefaultBrowser( event.GetURL() );
-        event.Veto(); 
+        event.Veto();
     }
 
 private:
+    static std::unordered_map<wxWindow*, DIALOG_LANTU_MALL*>& getDialogCache()
+    {
+        static auto* s_cache = new std::unordered_map<wxWindow*, DIALOG_LANTU_MALL*>();
+        return *s_cache;
+    }
+
+    void OnWebLoaded( wxWebViewEvent& event )
+    {
+        wxString url = event.GetURL();
+        if( !url.IsEmpty() && url != wxS( "about:blank" ) )
+            m_pageLoadFailed = false;
+
+        event.Skip();
+    }
+
+    void OnWebError( wxWebViewEvent& event )
+    {
+        m_pageLoadFailed = true;
+        event.Skip();
+    }
+
+    void OnCloseWindow( wxCloseEvent& )
+    {
+        if( IsModal() )
+            EndModal( wxID_CANCEL );
+        else
+            Hide();
+    }
+
+    void OnShow( wxShowEvent& event )
+    {
+        if( event.IsShown() && m_webView )
+        {
+            // 解决 Windows WebView2 隐藏后再次 ShowModal 时的边界同步与输入焦点问题
+            CallAfter( [this]()
+            {
+                if( IsShown() && m_webView )
+                {
+                    Layout();
+                    SendSizeEvent();
+                    m_webView->Refresh();
+                    m_webView->SetFocus();
+                }
+            } );
+        }
+
+        event.Skip();
+    }
+
+    void OnCharHook( wxKeyEvent& event )
+    {
+        if( event.GetKeyCode() == WXK_ESCAPE && IsModal() )
+        {
+            EndModal( wxID_CANCEL );
+            return;
+        }
+
+        event.Skip();
+    }
+
+    wxWindow*  m_ownerKey;
     wxWebView* m_webView;
+    bool       m_pageLoadFailed;
 };
 
 
@@ -433,14 +560,30 @@ int SCH_DRAWING_TOOLS::PlaceSymbol( const TOOL_EVENT& aEvent )
 
                 m_toolMgr->RunAction( ACTIONS::selectionClear );
 
-                DIALOG_LANTU_MALL mallDialog( m_frame );
-                int dialogResult = wxID_CANCEL;
+                int      dialogResult = wxID_CANCEL;
+                wxString selectedLibId;
+                wxString symbolUrl;
+                wxString fpUrl;
+                wxString fpName;
 
                 RunMainStack( [&]() {
-                    dialogResult = mallDialog.ShowModal();
-                });
+                    DIALOG_LANTU_MALL* mallDialog = DIALOG_LANTU_MALL::GetOrCreate( m_frame );
+                    if( !mallDialog )
+                        return;
 
-                if( dialogResult != wxID_OK || mallDialog.m_selectedLibId.IsEmpty() || mallDialog.m_symbolUrl.IsEmpty() )
+                    mallDialog->PrepareForReuse();
+                    dialogResult = mallDialog->ShowModal();
+
+                    if( dialogResult == wxID_OK )
+                    {
+                        selectedLibId = mallDialog->m_selectedLibId;
+                        symbolUrl     = mallDialog->m_symbolUrl;
+                        fpUrl         = mallDialog->m_fpUrl;
+                        fpName        = mallDialog->m_fpName;
+                    }
+                } );
+
+                if( dialogResult != wxID_OK || selectedLibId.IsEmpty() || symbolUrl.IsEmpty() )
                 {
                     // 🌟 蓝兔智营修改 3：直接关闭商城窗口（点右上角 X 或取消）时，立即 break 退出工具！
                     // 解决关闭窗口后点画布空白处再次弹窗的 Bug
@@ -449,7 +592,7 @@ int SCH_DRAWING_TOOLS::PlaceSymbol( const TOOL_EVENT& aEvent )
 
                 m_frame->ShowInfoBarMsg( _( "正在从云端下载模型..." ) );
 
-                wxString safeLibId = mallDialog.m_selectedLibId;
+                wxString safeLibId = selectedLibId;
                 safeLibId.Replace(wxS("/"), wxS("_")); 
                 safeLibId.Replace(wxS("\\"), wxS("_"));
 
@@ -460,7 +603,7 @@ int SCH_DRAWING_TOOLS::PlaceSymbol( const TOOL_EVENT& aEvent )
                     wxRemoveFile(tempFilePath); 
                 }
 
-                wxString safeUrl = mallDialog.m_symbolUrl;
+                wxString safeUrl = symbolUrl;
                 safeUrl.Replace(wxS("\""), wxS("")); 
                 
                 wxString cmd = wxString::Format(wxS("curl -s -L -f --max-time 20 -o \"%s\" \"%s\""), tempFilePath, safeUrl);
@@ -535,9 +678,9 @@ int SCH_DRAWING_TOOLS::PlaceSymbol( const TOOL_EVENT& aEvent )
 
                 symbol = new SCH_SYMBOL( *safeLibSymbol, &m_frame->GetCurrentSheet(), sel, cursorPos, &m_frame->Schematic() );
 
-                if ( !mallDialog.m_fpName.IsEmpty() )
+                if ( !fpName.IsEmpty() )
                 {
-                    wxString newFpName = wxS("LantuBOM:") + mallDialog.m_selectedLibId + wxS("_") + mallDialog.m_fpName;
+                    wxString newFpName = wxS("LantuBOM:") + selectedLibId + wxS("_") + fpName;
                     
                     if ( SCH_FIELD* fpField = symbol->GetField( FIELD_T::FOOTPRINT ) )
                     {
