@@ -167,6 +167,114 @@ static bool takePendingDirectPlace( wxWindow* aFrame, LANTU_DIRECT_PLACE_REQ& aO
     return true;
 }
 
+// 🌟 蓝兔智营：仅修正原理图符号(LIB_SYMBOL)局部原点偏移，完全不触碰 PCB 封装与贴片坐标
+static void recenterLantuLibSymbol( LIB_SYMBOL& aSymbol )
+{
+    int minX = std::numeric_limits<int>::max();
+    int maxX = std::numeric_limits<int>::min();
+    int minY = std::numeric_limits<int>::max();
+    int maxY = std::numeric_limits<int>::min();
+
+    bool     hasBody = false;
+    bool     hasPin  = false;
+    VECTOR2I refPinPos( 0, 0 );
+
+    // 1. 仅统计引脚与本体图形的包围盒（跳过注入在 (0,0) 的属性字段，防止被隐藏字段拉偏）
+    for( const SCH_ITEM& item : aSymbol.GetDrawItems() )
+    {
+        if( item.Type() == SCH_FIELD_T )
+            continue;
+
+        if( !hasPin && item.Type() == SCH_PIN_T )
+        {
+            refPinPos = item.GetPosition();
+            hasPin    = true;
+        }
+
+        const BOX2I bbox = item.GetBoundingBox();
+        const int   bx0  = std::min( bbox.GetLeft(), bbox.GetRight() );
+        const int   bx1  = std::max( bbox.GetLeft(), bbox.GetRight() );
+        const int   by0  = std::min( bbox.GetTop(), bbox.GetBottom() );
+        const int   by1  = std::max( bbox.GetTop(), bbox.GetBottom() );
+
+        minX    = std::min( minX, bx0 );
+        maxX    = std::max( maxX, bx1 );
+        minY    = std::min( minY, by0 );
+        maxY    = std::max( maxY, by1 );
+        hasBody = true;
+    }
+
+    if( !hasBody )
+        return;
+
+    const int  cx                = minX + ( maxX - minX ) / 2;
+    const int  cy                = minY + ( maxY - minY ) / 2;
+    const int  threshold         = schIUScale.MilsToIU( 150 ); // 仅原点脱离本体或偏心超过 150 mils (3.81mm) 时校准
+    const bool originOutsideBody = ( 0 < minX || 0 > maxX || 0 < minY || 0 > maxY );
+
+    if( !originOutsideBody && std::abs( cx ) <= threshold && std::abs( cy ) <= threshold )
+        return;
+
+    // 2. 计算平移量，并以首引脚为基准吸附到 50 mil (1.27mm) 标准原理图栅格，确保引脚不脱格
+    const int gridStep = schIUScale.MilsToIU( 50 );
+    VECTOR2I  delta( 0, 0 );
+
+    if( hasPin )
+    {
+        VECTOR2I idealPinPos( refPinPos.x - cx, refPinPos.y - cy );
+        VECTOR2I snappedPinPos(
+                KiROUND( static_cast<double>( idealPinPos.x ) / gridStep ) * gridStep,
+                KiROUND( static_cast<double>( idealPinPos.y ) / gridStep ) * gridStep );
+        delta = snappedPinPos - refPinPos;
+    }
+    else
+    {
+        delta = VECTOR2I(
+                KiROUND( static_cast<double>( -cx ) / gridStep ) * gridStep,
+                KiROUND( static_cast<double>( -cy ) / gridStep ) * gridStep );
+    }
+
+    if( delta == VECTOR2I( 0, 0 ) )
+        return;
+
+    // 3. 整体平移本体与引脚；隐藏字段直接归零在 (0,0)，防止把符号包围盒再次撑大
+    const int fieldMargin = schIUScale.MilsToIU( 300 );
+
+    for( SCH_ITEM& item : aSymbol.GetDrawItems() )
+    {
+        if( item.Type() == SCH_FIELD_T )
+        {
+            SCH_FIELD& field = static_cast<SCH_FIELD&>( item );
+
+            if( !field.IsVisible() )
+            {
+                field.SetPosition( VECTOR2I( 0, 0 ) );
+            }
+            else
+            {
+                VECTOR2I fp       = field.GetPosition();
+                bool     nearBody = ( fp.x >= minX - fieldMargin && fp.x <= maxX + fieldMargin
+                                      && fp.y >= minY - fieldMargin && fp.y <= maxY + fieldMargin );
+                if( nearBody )
+                    field.Move( delta );
+                else
+                    field.SetPosition( VECTOR2I( 0, 0 ) );
+            }
+        }
+        else
+        {
+            item.Move( delta );
+        }
+    }
+
+    auto clearCache = []( auto& aSym )
+    {
+        if constexpr( requires { aSym.ClearBoundingBoxCache(); } )
+            aSym.ClearBoundingBoxCache();
+    };
+    clearCache( aSymbol );
+}
+
 } // namespace
 
 SCH_DRAWING_TOOLS::SCH_DRAWING_TOOLS() :
@@ -789,6 +897,9 @@ int SCH_DRAWING_TOOLS::PlaceSymbol( const TOOL_EVENT& aEvent )
                                 wxString fullId = wxS("LantuBOM:") + safeLibId;
                                 dynamicLibId.Parse( fullId, false );
                                 safeLibSymbol->SetLibId( dynamicLibId );
+
+                                // 🌟 仅居中原理图符号局部原点到鼠标正中心，不影响 PCB 封装与贴片坐标
+                                recenterLantuLibSymbol( *safeLibSymbol );
                             }
                         }
                     }
