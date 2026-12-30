@@ -117,7 +117,8 @@
 #define PROJECT_FILES_CAPTION  _( "Project Files" )
 
 #define ID_INIT_WATCHED_PATHS  52913
-#define ID_LANTU_ACTIVATE_TAB  26901
+#define ID_LANTU_ACTIVATE_TAB      26901
+#define ID_LANTU_ACTIVATE_TAB_EXT  59901
 
 #define SEP()   wxFileName::GetPathSeparator()
 
@@ -2074,16 +2075,18 @@ KICAD_MANAGER_FRAME::KICAD_MANAGER_FRAME( wxWindow* parent, const wxString& titl
     s_tabCoordinator = std::make_unique<LANTU_TAB_COORDINATOR>(
             this, &m_auimgr, m_projectTreePane, m_tbLeft, m_notebook, proxyMenuBar );
 
-    Bind( wxEVT_MENU,
-          []( wxCommandEvent& aEvt )
-          {
-              if( s_tabCoordinator )
-              {
-                  if( auto* targetFrame = static_cast<wxFrame*>( aEvt.GetClientData() ) )
-                      s_tabCoordinator->ActivateTabForFrame( targetFrame );
-              }
-          },
-          ID_LANTU_ACTIVATE_TAB );
+    auto onActivateTab =
+            []( wxCommandEvent& aEvt )
+            {
+                if( s_tabCoordinator )
+                {
+                    if( auto* targetFrame = static_cast<wxFrame*>( aEvt.GetClientData() ) )
+                        s_tabCoordinator->ActivateTabForFrame( targetFrame );
+                }
+            };
+
+    Bind( wxEVT_MENU, onActivateTab, ID_LANTU_ACTIVATE_TAB );
+    Bind( wxEVT_MENU, onActivateTab, ID_LANTU_ACTIVATE_TAB_EXT );
 
     m_auimgr.GetPane( m_projectTreePane ).MinSize( FromDIP( 160 ), FromDIP( 80 ) );
 

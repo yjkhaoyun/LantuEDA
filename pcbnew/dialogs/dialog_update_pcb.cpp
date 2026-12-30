@@ -17,11 +17,17 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <unordered_set>
+
+#include <wx/app.h>
+#include <wx/toplevel.h>
+
 #include <pcb_edit_frame.h>
 #include <pcbnew_settings.h>
 #include <dialog_update_pcb.h>
 #include <ratsnest/ratsnest_data.h>
 #include "widgets/wx_html_report_panel.h"
+#include <reporter.h>
 #include <netlist_reader/pcb_netlist.h>
 #include <netlist_reader/board_netlist_updater.h>
 #include <pcb_group.h>
@@ -31,6 +37,98 @@
 #include <view/view_controls.h>
 #include <kiface_base.h>
 #include <kiplatform/ui.h>
+
+
+namespace
+{
+
+// LantuEDA 单窗口多标签协同：与 pcb_edit_frame.cpp / kicad_manager_frame.cpp 保持一致的切页事件 ID
+constexpr int ID_LANTU_ACTIVATE_TAB = 59901;
+
+// 记录已点击过「更新 PCB」的弹窗实例（免改 dialog_update_pcb.h，避免触发多余重编）
+static std::unordered_set<const DIALOG_UPDATE_PCB*> s_appliedUpdateDialogs;
+
+
+static void activateLantuPcbTab( wxWindow* aFrame, bool aSynchronous )
+{
+    if( !aFrame || !wxTheApp )
+        return;
+
+    wxWindow* targetTop = nullptr;
+
+    for( wxWindow* win : wxTopLevelWindows )
+    {
+        if( auto* edaFrame = dynamic_cast<EDA_BASE_FRAME*>( win );
+            edaFrame && edaFrame->IsType( KICAD_MAIN_FRAME_T ) )
+        {
+            targetTop = edaFrame;
+            break;
+        }
+    }
+
+    if( !targetTop )
+        targetTop = wxTheApp->GetTopWindow();
+
+    if( targetTop && targetTop != aFrame )
+    {
+        wxCommandEvent evt( wxEVT_MENU, ID_LANTU_ACTIVATE_TAB );
+        evt.SetClientData( aFrame );
+
+        if( aSynchronous )
+            targetTop->GetEventHandler()->ProcessEvent( evt );
+        else
+            wxPostEvent( targetTop, evt );
+    }
+}
+
+
+static bool hasUpdateErrors( WX_HTML_REPORT_PANEL* aPanel )
+{
+    if( !aPanel )
+        return false;
+
+    auto check = []( auto* aReportPanel ) -> bool
+    {
+        if constexpr( requires { aReportPanel->Count( RPT_SEVERITY_ERROR ); } )
+            return aReportPanel->Count( RPT_SEVERITY_ERROR ) > 0;
+        else if constexpr( requires { aReportPanel->HasErrors(); } )
+            return aReportPanel->HasErrors();
+        else if constexpr( requires { aReportPanel->GetErrorCount(); } )
+            return aReportPanel->GetErrorCount() > 0;
+        else
+            return false;
+    };
+
+    return check( aPanel );
+}
+
+
+static void closeUpdateDialogOk( DIALOG_UPDATE_PCB* aDialog )
+{
+    if( !aDialog )
+        return;
+
+    auto doClose = []( auto* aDlg )
+    {
+        if constexpr( requires { aDlg->IsQuasiModal(); aDlg->EndQuasiModal( wxID_OK ); } )
+        {
+            if( aDlg->IsQuasiModal() )
+            {
+                aDlg->EndQuasiModal( wxID_OK );
+                return;
+            }
+        }
+
+        if( aDlg->IsModal() )
+            aDlg->EndModal( wxID_OK );
+        else
+            aDlg->Close();
+    };
+
+    doClose( aDialog );
+}
+
+} // namespace
 
 
 DIALOG_UPDATE_PCB::DIALOG_UPDATE_PCB( PCB_EDIT_FRAME* aParent, NETLIST* aNetlist ) :
@@ -60,6 +158,33 @@ DIALOG_UPDATE_PCB::DIALOG_UPDATE_PCB( PCB_EDIT_FRAME* aParent, NETLIST* aNetlist
 
 DIALOG_UPDATE_PCB::~DIALOG_UPDATE_PCB()
 {
+    const bool appliedUpdate = ( s_appliedUpdateDialogs.erase( this ) > 0 );
+
+    if( appliedUpdate && m_frame )
+    {
+        // 1. 弹窗关闭后立即同步切到 PCB 标签页，确保下方的 Move 拖拽与画布聚焦直接落在可见 PCB 上
+        if( Kiface().IsSingle() )
+            m_frame->Raise();
+        else
+            activateLantuPcbTab( m_frame, true );
+
+        if( wxWindow* canvas = m_frame->GetCanvas() )
+            canvas->SetFocus();
+
+        // 2. 下一帧再异步加固一次切页与聚焦，防止 Windows 退出模态循环时把焦点回弹回原理图标签页
+        PCB_EDIT_FRAME* pcbFrame = m_frame;
+        pcbFrame->CallAfter( [pcbFrame]()
+        {
+            if( Kiface().IsSingle() )
+                pcbFrame->Raise();
+            else
+                activateLantuPcbTab( pcbFrame, false );
+
+            if( wxWindow* canvas = pcbFrame->GetCanvas() )
+                canvas->SetFocus();
+        } );
+    }
+
     if( m_runDragCommand )
     {
         PCB_SELECTION_TOOL* selTool = m_frame->GetToolManager()->GetTool<PCB_SELECTION_TOOL>();
@@ -169,7 +294,13 @@ void DIALOG_UPDATE_PCB::OnUpdateClick( wxCommandEvent& event )
     m_messagePanel->SetLabel( _( "Changes Applied to PCB" ) );
     PerformUpdate( false );
 
+    s_appliedUpdateDialogs.insert( this );
+
     m_sdbSizer1Cancel->SetDefault();
     // wxWidgets has a tendency to keep both buttons highlighted without the following:
     m_sdbSizer1OK->Enable( false );
+
+    // LantuEDA 优化：若本次更新无错误，自动关闭弹窗并跳转至 PCB 标签页；存在错误时保留窗口方便排查
+    if( !hasUpdateErrors( m_messagePanel ) )
+        closeUpdateDialogOk( this );
 }
