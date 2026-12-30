@@ -26,6 +26,7 @@
 #include <advanced_config.h>
 #include <api/api_plugin_manager.h>
 #include <autorouter/lantu_autorouter.h>
+#include <tools/drawing_tool.h>
 #include <bitmaps.h>
 #include <board.h>
 #include <board_design_settings.h>
@@ -81,6 +82,12 @@ ACTION_TOOLBAR_CONTROL s_lantuBoardOutlineBtnCtrl(
         "control.LantuBoardOutlineBtn",
         wxString::FromUTF8( "放置板框" ),
         wxString::FromUTF8( "自动切换到边框层 (Edge.Cuts) 并绘制闭合矩形电路板外框" ),
+        { FRAME_PCB_EDITOR } );
+
+ACTION_TOOLBAR_CONTROL s_lantuOneClickPourBtnCtrl(
+        "control.LantuOneClickPourBtn",
+        wxString::FromUTF8( "一键铺铜" ),
+        wxString::FromUTF8( "沿当前板框 (Edge.Cuts) 一键铺铜并自动填充（默认 GND，顶/底层）" ),
         { FRAME_PCB_EDITOR } );
 
 ACTION_TOOLBAR_CONTROL s_lantuAutorouteBtnCtrl(
@@ -420,6 +427,7 @@ std::optional<TOOLBAR_CONFIGURATION> PCB_EDIT_TOOLBAR_SETTINGS::DefaultToolbarCo
 
         config.AppendSeparator()
               .AppendControl( s_lantuBoardOutlineBtnCtrl )
+              .AppendControl( s_lantuOneClickPourBtnCtrl )
               .AppendControl( s_lantuAutorouteBtnCtrl );
 
         config.AppendSeparator()
@@ -533,6 +541,28 @@ void PCB_EDIT_FRAME::configureToolbars()
             };
 
     RegisterCustomToolbarControlFactory( s_lantuBoardOutlineBtnCtrl, lantuBoardOutlineBtnFactory );
+
+    // LantuEDA 一键铺铜快捷按钮
+    auto lantuOneClickPourBtnFactory =
+            [this]( ACTION_TOOLBAR* aToolbar )
+            {
+                wxButton* btn = new wxButton( aToolbar, wxID_ANY,
+                                              wxString::FromUTF8( "一键铺铜" ),
+                                              wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT );
+                btn->SetToolTip( wxString::FromUTF8( "沿当前板框 (Edge.Cuts) 一键铺铜并自动填充（默认 GND，顶/底层）" ) );
+                btn->Bind( wxEVT_BUTTON,
+                           [this]( wxCommandEvent& )
+                           {
+                               CallAfter( [this]()
+                               {
+                                   DRAWING_TOOL::RunOneClickCopperPour( this );
+                               } );
+                           } );
+
+                aToolbar->Add( btn );
+            };
+
+    RegisterCustomToolbarControlFactory( s_lantuOneClickPourBtnCtrl, lantuOneClickPourBtnFactory );
 
     // LantuEDA 一键自动布线快捷按钮
     auto lantuAutorouteBtnFactory =

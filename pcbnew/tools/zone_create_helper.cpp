@@ -33,7 +33,82 @@
 #include <view/view_controls.h>
 #include <generators/pcb_via_stitch.h>
 #include <dialogs/dialog_via_stitch_properties.h>
+#include <type_traits>
 #include <pcb_base_edit_frame.h>
+
+namespace
+{
+
+static int findPreferredGroundNetCode( const BOARD* aBoard )
+{
+    if( !aBoard )
+        return -1;
+
+    int commonGndCode  = -1;
+    int partialGndCode = -1;
+    int exactGndCode   = -1;
+
+    auto inspectNet = [&]( NETINFO_ITEM* aItem )
+    {
+        if( !aItem || exactGndCode > 0 )
+            return;
+
+        int code = aItem->GetNetCode();
+        if( code <= 0 )
+            return;
+
+        wxString upper     = aItem->GetNetname().Upper();
+        wxString shortName = upper.AfterLast( '/' );
+
+        if( shortName == wxS( "GND" ) || upper == wxS( "GND" ) )
+        {
+            exactGndCode = code;
+        }
+        else if( commonGndCode < 0
+                 && ( shortName == wxS( "DGND" ) || shortName == wxS( "AGND" )
+                      || shortName == wxS( "PGND" ) || shortName == wxS( "GNDD" )
+                      || shortName == wxS( "VSS" ) || shortName == wxS( "0V" ) ) )
+        {
+            commonGndCode = code;
+        }
+        else if( partialGndCode < 0
+                 && ( upper.Contains( wxS( "GND" ) ) || upper.Contains( wxS( "VSS" ) ) ) )
+        {
+            partialGndCode = code;
+        }
+    };
+
+    auto scanNetList = [&]( const auto& aNetList )
+    {
+        if constexpr( requires { aNetList.NetsByNetcode(); } )
+        {
+            for( const auto& [code, item] : aNetList.NetsByNetcode() )
+                inspectNet( item );
+        }
+        else
+        {
+            for( const auto& entry : aNetList )
+            {
+                if constexpr( std::is_pointer_v<std::decay_t<decltype( entry )>> )
+                    inspectNet( entry );
+                else
+                    inspectNet( entry.second );
+            }
+        }
+    };
+
+    scanNetList( aBoard->GetNetInfo() );
+
+    if( exactGndCode > 0 )
+        return exactGndCode;
+
+    if( commonGndCode > 0 )
+        return commonGndCode;
+
+    return partialGndCode;
+}
+
+} // namespace
 
 ZONE_CREATE_HELPER::ZONE_CREATE_HELPER( DRAWING_TOOL& aTool, PARAMS& aParams ):
         m_tool( aTool ),
@@ -124,6 +199,16 @@ std::unique_ptr<ZONE> ZONE_CREATE_HELPER::createNewZone( bool aKeepout )
 
         if( BOARD_CONNECTED_ITEM* bci = dynamic_cast<BOARD_CONNECTED_ITEM*>( item ) )
             zoneInfo.m_Netcode = bci->GetNetCode();
+    }
+
+    // LantuEDA: 新建常规铺铜区若未选中特定网络，自动默认选中板内 GND 网络，避免产生死铜
+    if( zoneInfo.m_Netcode <= 0 && !m_params.m_keepout && !m_params.m_thieving
+        && m_params.m_mode != ZONE_MODE::GRAPHIC_POLYGON && m_params.m_mode != ZONE_MODE::STITCH
+        && ( zoneInfo.m_Layers & LSET::AllCuMask() ).any() )
+    {
+        int gndNetCode = findPreferredGroundNetCode( board );
+        if( gndNetCode > 0 )
+            zoneInfo.m_Netcode = gndNetCode;
     }
 
     if( m_params.m_mode != ZONE_MODE::GRAPHIC_POLYGON && m_params.m_mode != ZONE_MODE::STITCH && !m_params.m_thieving )
@@ -235,14 +320,27 @@ void ZONE_CREATE_HELPER::commitZone( std::unique_ptr<ZONE> aZone )
     switch ( m_params.m_mode )
     {
         case ZONE_MODE::CUTOUT:
+        {
+            bool shouldAutoFill = m_params.m_sourceZone && !m_params.m_sourceZone->GetIsRuleArea()
+                                  && ( m_params.m_sourceZone->GetLayerSet() & LSET::AllCuMask() ).any();
+
             // For cutouts, subtract from the source
             performZoneCutout( *m_params.m_sourceZone, *aZone );
+
+            if( shouldAutoFill )
+                m_tool.GetManager()->PostAction( PCB_ACTIONS::zoneFillAll );
+
             break;
+        }
 
         case ZONE_MODE::ADD:
         case ZONE_MODE::SIMILAR:
         {
             BOARD_COMMIT commit( &m_tool );
+
+            bool shouldAutoFill = !aZone->GetIsRuleArea()
+                                  && ( aZone->GetLayerSet() & LSET::AllCuMask() ).any()
+                                  && !m_tool.m_isFootprintEditor;
 
             aZone->HatchBorder();
 
@@ -250,6 +348,11 @@ void ZONE_CREATE_HELPER::commitZone( std::unique_ptr<ZONE> aZone )
             commit.Push( _( "Draw Zone" ) );
 
             m_tool.GetManager()->RunAction<EDA_ITEM*>( ACTIONS::selectItem, aZone.release() );
+
+            // LantuEDA: 闭合铺铜区域后自动触发填充计算，无需再手动按 B 键
+            if( shouldAutoFill )
+                m_tool.GetManager()->PostAction( PCB_ACTIONS::zoneFillAll );
+
             break;
         }
 

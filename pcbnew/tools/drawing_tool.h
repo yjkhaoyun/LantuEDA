@@ -45,6 +45,7 @@ class PAD;
 class PCB_TRACK;
 class DRC_ENGINE;
 class PCB_BASE_EDIT_FRAME;
+class PCB_EDIT_FRAME;
 class PCB_SHAPE;
 class BOARD_CONNECTED_ITEM;
 class PCB_VIA;
@@ -255,6 +256,19 @@ public:
      */
     int DrawZone(  const TOOL_EVENT& aEvent );
 
+    /**
+     * LantuEDA: 下次启动 DrawZone 时使用嘉立创风格「两点拉框矩形铺铜」模式。
+     */
+    void SetNextZoneRectangular( bool aRectangular )
+    {
+        m_nextZoneRectangular = aRectangular;
+    }
+
+    /**
+     * LantuEDA: 一键按板框 (Edge.Cuts) 自动铺铜并立即灌铜填充。
+     */
+    static void RunOneClickCopperPour( PCB_EDIT_FRAME* aFrame );
+
     int DrawVia( const TOOL_EVENT& aEvent );
 
     /**
@@ -324,6 +338,8 @@ private:
      * @return true if a suitable zone was found, or the action doesn't need a zone. False if
      *         the action needs a zone but none was found.
      */
+    int drawRectangularZone( const TOOL_EVENT& aEvent );
+
     bool getSourceZoneForAction( ZONE_MODE aMode, ZONE** aZone );
 
     /**
@@ -398,6 +414,7 @@ private:
     PCB_BASE_EDIT_FRAME*      m_frame;
     MODE                      m_mode;
     bool                      m_inDrawingTool;     // Re-entrancy guard
+    bool                      m_nextZoneRectangular = false;
 
     PCB_LAYER_ID              m_layer;             // The layer we last drew on
     STROKE_PARAMS             m_stroke;            // Current stroke for multi-segment drawing

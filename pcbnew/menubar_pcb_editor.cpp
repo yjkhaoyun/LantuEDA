@@ -22,6 +22,7 @@
 
 #include <advanced_config.h>
 #include <autorouter/lantu_autorouter.h>
+#include <tools/drawing_tool.h>
 #include <bitmaps.h>
 #include <file_history.h>
 #include <kiface_base.h>
@@ -360,6 +361,8 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
     constexpr int ID_LANTU_AUTO_ROUTE        = 26950;
     constexpr int ID_LANTU_PLACE_OUTLINE_RECT = 26951;
     constexpr int ID_LANTU_PLACE_OUTLINE_POLY = 26952;
+    constexpr int ID_LANTU_ONE_CLICK_POUR     = 26953;
+    constexpr int ID_LANTU_PLACE_ZONE_RECT    = 26954;
 
     placeMenu->Append( ID_LANTU_PLACE_OUTLINE_RECT,
                        wxString::FromUTF8( "放置板框 (矩形)" ),
@@ -375,8 +378,14 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
                     wxString::FromUTF8( "放置微孔叠层" ) );
     placeMenu->Add( PCB_ACTIONS::makeViaStack, ACTION_MENU::NORMAL,
                     wxString::FromUTF8( "从选中项创建微孔叠层" ) );
+    placeMenu->Append( ID_LANTU_ONE_CLICK_POUR,
+                       wxString::FromUTF8( "一键铺铜 (按板框)..." ),
+                       wxString::FromUTF8( "自动读取板框 (Edge.Cuts) 轮廓，一键配置网络与铜层并立即填充" ) );
+    placeMenu->Append( ID_LANTU_PLACE_ZONE_RECT,
+                       wxString::FromUTF8( "铺铜区域 (矩形)" ),
+                       wxString::FromUTF8( "嘉立创风格两点拉框绘制矩形铺铜，完成后自动填充" ) );
     placeMenu->Add( PCB_ACTIONS::drawZone, ACTION_MENU::NORMAL,
-                    wxString::FromUTF8( "铺铜区域" ) );
+                    wxString::FromUTF8( "铺铜区域 (多边形)" ) );
     placeMenu->Add( PCB_ACTIONS::drawCopperThievingZone, ACTION_MENU::NORMAL,
                     wxString::FromUTF8( "平衡铺铜区 (盗铜)" ) );
     placeMenu->Add( PCB_ACTIONS::drawRuleArea, ACTION_MENU::NORMAL,
@@ -482,9 +491,41 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
                      [startOutlineDraw]( wxCommandEvent& ) { startOutlineDraw( &PCB_ACTIONS::drawRectangle ); },
                      ID_LANTU_PLACE_OUTLINE_RECT );
 
+    auto startRectZoneDraw = [this]()
+    {
+        CallAfter( [this]()
+        {
+            if( m_toolManager )
+            {
+                m_toolManager->DeactivateTool();
+
+                if( DRAWING_TOOL* drawTool = m_toolManager->GetTool<DRAWING_TOOL>() )
+                    drawTool->SetNextZoneRectangular( true );
+
+                TOOL_EVENT evt = PCB_ACTIONS::drawZone.MakeEvent();
+                evt.SetHasPosition( false );
+                m_toolManager->ProcessEvent( evt );
+            }
+
+            if( GetCanvas() )
+                GetCanvas()->SetFocus();
+        } );
+    };
+
     placeMenu->Bind( wxEVT_MENU,
                      [startOutlineDraw]( wxCommandEvent& ) { startOutlineDraw( &PCB_ACTIONS::drawPolygon ); },
                      ID_LANTU_PLACE_OUTLINE_POLY );
+
+    placeMenu->Bind( wxEVT_MENU,
+                     [this]( wxCommandEvent& )
+                     {
+                         CallAfter( [this]() { DRAWING_TOOL::RunOneClickCopperPour( this ); } );
+                     },
+                     ID_LANTU_ONE_CLICK_POUR );
+
+    placeMenu->Bind( wxEVT_MENU,
+                     [startRectZoneDraw]( wxCommandEvent& ) { startRectZoneDraw(); },
+                     ID_LANTU_PLACE_ZONE_RECT );
 
     //-- Route Menu ----------------------------------------------------------
     //
@@ -532,6 +573,17 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
         Bind( wxEVT_MENU,
               [startOutlineDraw]( wxCommandEvent& ) { startOutlineDraw( &PCB_ACTIONS::drawPolygon ); },
               ID_LANTU_PLACE_OUTLINE_POLY );
+
+        Bind( wxEVT_MENU,
+              [this]( wxCommandEvent& )
+              {
+                  CallAfter( [this]() { DRAWING_TOOL::RunOneClickCopperPour( this ); } );
+              },
+              ID_LANTU_ONE_CLICK_POUR );
+
+        Bind( wxEVT_MENU,
+              [startRectZoneDraw]( wxCommandEvent& ) { startRectZoneDraw(); },
+              ID_LANTU_PLACE_ZONE_RECT );
 
         Bind( wxEVT_DESTROY,
               [this]( wxWindowDestroyEvent& aEvt )

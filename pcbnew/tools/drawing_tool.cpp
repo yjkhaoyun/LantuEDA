@@ -59,8 +59,17 @@
 #include <widgets/appearance_controls.h>
 #include <widgets/wx_infobar.h>
 #include <wildcards_and_files_ext.h>
+#include <algorithm>
+#include <type_traits>
+#include <wx/button.h>
+#include <wx/checkbox.h>
+#include <wx/choice.h>
+#include <wx/dialog.h>
 #include <wx/filedlg.h>
 #include <wx/msgdlg.h>
+#include <wx/sizer.h>
+#include <wx/stattext.h>
+#include <wx/textctrl.h>
 
 #include <bitmaps.h>
 #include <board.h>
@@ -3572,6 +3581,718 @@ bool DRAWING_TOOL::getSourceZoneForAction( ZONE_MODE aMode, ZONE** aZone )
 }
 
 
+namespace
+{
+
+static std::vector<NETINFO_ITEM*> lantuCollectBoardNets( const BOARD* aBoard )
+{
+    std::vector<NETINFO_ITEM*> nets;
+
+    if( !aBoard )
+        return nets;
+
+    const NETINFO_LIST& netInfo = aBoard->GetNetInfo();
+
+    auto collect = [&]( const auto& aNetList )
+    {
+        if constexpr( requires { aNetList.NetsByNetcode(); } )
+        {
+            for( const auto& [code, item] : aNetList.NetsByNetcode() )
+            {
+                if( item && code > 0 )
+                    nets.push_back( item );
+            }
+        }
+        else
+        {
+            for( const auto& entry : aNetList )
+            {
+                NETINFO_ITEM* item = nullptr;
+
+                if constexpr( std::is_pointer_v<std::decay_t<decltype( entry )>> )
+                    item = entry;
+                else
+                    item = entry.second;
+
+                if( item && item->GetNetCode() > 0 )
+                    nets.push_back( item );
+            }
+        }
+    };
+
+    collect( netInfo );
+
+    std::sort( nets.begin(), nets.end(),
+               []( const NETINFO_ITEM* a, const NETINFO_ITEM* b )
+               {
+                   return a->GetNetname().CmpNoCase( b->GetNetname() ) < 0;
+               } );
+
+    return nets;
+}
+
+
+static int lantuFindPreferredGndNetIndex( const std::vector<NETINFO_ITEM*>& aNets )
+{
+    int exactGndIdx   = -1;
+    int commonGndIdx  = -1;
+    int partialGndIdx = -1;
+
+    for( size_t i = 0; i < aNets.size(); ++i )
+    {
+        wxString upper = aNets[i]->GetNetname().Upper();
+        wxString shortName = upper.AfterLast( '/' );
+
+        if( shortName == wxS( "GND" ) || upper == wxS( "GND" ) )
+        {
+            exactGndIdx = static_cast<int>( i );
+            break;
+        }
+
+        if( commonGndIdx < 0
+            && ( shortName == wxS( "DGND" ) || shortName == wxS( "AGND" )
+                 || shortName == wxS( "PGND" ) || shortName == wxS( "GNDD" )
+                 || shortName == wxS( "VSS" ) || shortName == wxS( "0V" ) ) )
+        {
+            commonGndIdx = static_cast<int>( i );
+        }
+
+        if( partialGndIdx < 0 && ( upper.Contains( wxS( "GND" ) ) || upper.Contains( wxS( "VSS" ) ) ) )
+        {
+            partialGndIdx = static_cast<int>( i );
+        }
+    }
+
+    if( exactGndIdx >= 0 )
+        return exactGndIdx;
+
+    if( commonGndIdx >= 0 )
+        return commonGndIdx;
+
+    return partialGndIdx;
+}
+
+
+class LANTU_ONE_CLICK_POUR_DIALOG : public wxDialog
+{
+public:
+    LANTU_ONE_CLICK_POUR_DIALOG( PCB_EDIT_FRAME* aParent, BOARD* aBoard ) :
+            wxDialog( aParent, wxID_ANY, wxString::FromUTF8( "一键铺铜 — LantuEDA" ),
+                      wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE ),
+            m_board( aBoard )
+    {
+        wxBoxSizer* rootSizer = new wxBoxSizer( wxVERTICAL );
+        wxBoxSizer* bodySizer = new wxBoxSizer( wxVERTICAL );
+
+        wxStaticText* titleLbl = new wxStaticText(
+                this, wxID_ANY, wxString::FromUTF8( "沿当前板框 (Edge.Cuts) 一键铺铜并自动填充" ) );
+        wxFont titleFont = titleLbl->GetFont();
+        titleFont.SetWeight( wxFONTWEIGHT_BOLD );
+        titleLbl->SetFont( titleFont );
+        bodySizer->Add( titleLbl, 0, wxBOTTOM, FromDIP( 10 ) );
+
+        // 1. 铺铜网络选择（自动优先匹配 GND）
+        wxBoxSizer* netRow = new wxBoxSizer( wxHORIZONTAL );
+        netRow->Add( new wxStaticText( this, wxID_ANY, wxString::FromUTF8( "铺铜网络：" ) ),
+                     0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP( 8 ) );
+
+        m_nets = lantuCollectBoardNets( m_board );
+        wxArrayString netChoices;
+
+        for( NETINFO_ITEM* net : m_nets )
+            netChoices.Add( net->GetNetname() );
+
+        netChoices.Add( wxString::FromUTF8( "<无网络>" ) );
+
+        m_netChoice = new wxChoice( this, wxID_ANY, wxDefaultPosition, FromDIP( wxSize( 220, -1 ) ), netChoices );
+        int preferredIdx = lantuFindPreferredGndNetIndex( m_nets );
+
+        if( preferredIdx >= 0 )
+            m_netChoice->SetSelection( preferredIdx );
+        else if( !m_nets.empty() )
+            m_netChoice->SetSelection( 0 );
+        else
+            m_netChoice->SetSelection( 0 );
+
+        netRow->Add( m_netChoice, 1, wxEXPAND );
+        bodySizer->Add( netRow, 0, wxEXPAND | wxBOTTOM, FromDIP( 10 ) );
+
+        // 2. 铜层勾选（默认勾选顶层 F.Cu 与底层 B.Cu）
+        bodySizer->Add( new wxStaticText( this, wxID_ANY, wxString::FromUTF8( "铺铜层：" ) ),
+                        0, wxBOTTOM, FromDIP( 4 ) );
+
+        wxFlexGridSizer* layerGrid = new wxFlexGridSizer( 2, FromDIP( 6 ), FromDIP( 18 ) );
+        LSET cuMask = LSET::AllCuMask( m_board->GetCopperLayerCount() );
+
+        for( PCB_LAYER_ID layer : cuMask )
+        {
+            wxString label;
+
+            if( layer == F_Cu )
+                label = wxString::FromUTF8( "顶层 (F.Cu)" );
+            else if( layer == B_Cu )
+                label = wxString::FromUTF8( "底层 (B.Cu)" );
+            else
+                label = wxString::Format( wxString::FromUTF8( "内层 (%s)" ), m_board->GetLayerName( layer ) );
+
+            wxCheckBox* cb = new wxCheckBox( this, wxID_ANY, label );
+            cb->SetValue( layer == F_Cu || layer == B_Cu );
+            m_layerChecks.emplace_back( layer, cb );
+            layerGrid->Add( cb, 0, wxALIGN_CENTER_VERTICAL );
+        }
+
+        bodySizer->Add( layerGrid, 0, wxLEFT | wxBOTTOM, FromDIP( 10 ) );
+
+        // 3. 铺铜间距、最小铜宽与焊盘连接
+        wxFlexGridSizer* paramGrid = new wxFlexGridSizer( 2, FromDIP( 8 ), FromDIP( 10 ) );
+        paramGrid->AddGrowableCol( 1, 1 );
+
+        paramGrid->Add( new wxStaticText( this, wxID_ANY, wxString::FromUTF8( "电气间距 (mm)：" ) ),
+                        0, wxALIGN_CENTER_VERTICAL );
+        m_clearanceInput = new wxTextCtrl( this, wxID_ANY, wxS( "0.3" ),
+                                           wxDefaultPosition, FromDIP( wxSize( 120, -1 ) ) );
+        paramGrid->Add( m_clearanceInput, 1, wxEXPAND );
+
+        paramGrid->Add( new wxStaticText( this, wxID_ANY, wxString::FromUTF8( "最小铜宽 (mm)：" ) ),
+                        0, wxALIGN_CENTER_VERTICAL );
+        m_minWidthInput = new wxTextCtrl( this, wxID_ANY, wxS( "0.2" ),
+                                          wxDefaultPosition, FromDIP( wxSize( 120, -1 ) ) );
+        paramGrid->Add( m_minWidthInput, 1, wxEXPAND );
+
+        paramGrid->Add( new wxStaticText( this, wxID_ANY, wxString::FromUTF8( "焊盘连接：" ) ),
+                        0, wxALIGN_CENTER_VERTICAL );
+        wxArrayString connChoices;
+        connChoices.Add( wxString::FromUTF8( "花焊盘连接 (推荐，防虚焊)" ) );
+        connChoices.Add( wxString::FromUTF8( "全连接 (大电流直连)" ) );
+        connChoices.Add( wxString::FromUTF8( "不连接" ) );
+        m_connChoice = new wxChoice( this, wxID_ANY, wxDefaultPosition, wxDefaultSize, connChoices );
+        m_connChoice->SetSelection( 0 );
+        paramGrid->Add( m_connChoice, 1, wxEXPAND );
+
+        bodySizer->Add( paramGrid, 0, wxEXPAND | wxBOTTOM, FromDIP( 10 ) );
+
+        // 4. 常用选项
+        m_removeIslandsCheck = new wxCheckBox( this, wxID_ANY,
+                                               wxString::FromUTF8( "自动移除孤立死铜 (推荐)" ) );
+        m_removeIslandsCheck->SetValue( true );
+        bodySizer->Add( m_removeIslandsCheck, 0, wxBOTTOM, FromDIP( 6 ) );
+
+        m_replaceExistingCheck = new wxCheckBox( this, wxID_ANY,
+                                                 wxString::FromUTF8( "替换所选层上同网络的已有铺铜" ) );
+        m_replaceExistingCheck->SetValue( true );
+        bodySizer->Add( m_replaceExistingCheck, 0, wxBOTTOM, FromDIP( 12 ) );
+
+        // 5. 按钮行
+        wxBoxSizer* btnRow = new wxBoxSizer( wxHORIZONTAL );
+        wxButton* btnCancel = new wxButton( this, wxID_CANCEL, wxString::FromUTF8( "取消" ) );
+        wxButton* btnOk     = new wxButton( this, wxID_OK, wxString::FromUTF8( "一键铺铜并填充" ) );
+        btnOk->SetDefault();
+
+        btnRow->AddStretchSpacer( 1 );
+        btnRow->Add( btnCancel, 0, wxRIGHT, FromDIP( 8 ) );
+        btnRow->Add( btnOk, 0 );
+        bodySizer->Add( btnRow, 0, wxEXPAND );
+
+        rootSizer->Add( bodySizer, 1, wxEXPAND | wxALL, FromDIP( 14 ) );
+        SetSizerAndFit( rootSizer );
+        CentreOnParent();
+
+        btnOk->Bind( wxEVT_BUTTON, &LANTU_ONE_CLICK_POUR_DIALOG::onConfirm, this );
+    }
+
+    int GetSelectedNetCode() const
+    {
+        int sel = m_netChoice->GetSelection();
+
+        if( sel >= 0 && static_cast<size_t>( sel ) < m_nets.size() )
+            return m_nets[static_cast<size_t>( sel )]->GetNetCode();
+
+        return 0;
+    }
+
+    LSET GetSelectedLayers() const
+    {
+        LSET layers;
+
+        for( const auto& [layerId, cb] : m_layerChecks )
+        {
+            if( cb && cb->GetValue() )
+                layers.set( layerId );
+        }
+
+        return layers;
+    }
+
+    int GetClearanceIU() const
+    {
+        double mm = 0.3;
+        m_clearanceInput->GetValue().ToDouble( &mm );
+        return pcbIUScale.mmToIU( std::clamp( mm, 0.05, 10.0 ) );
+    }
+
+    int GetMinWidthIU() const
+    {
+        double mm = 0.2;
+        m_minWidthInput->GetValue().ToDouble( &mm );
+        return pcbIUScale.mmToIU( std::clamp( mm, 0.05, 5.0 ) );
+    }
+
+    ZONE_CONNECTION GetPadConnection() const
+    {
+        switch( m_connChoice->GetSelection() )
+        {
+        case 1:  return ZONE_CONNECTION::FULL;
+        case 2:  return ZONE_CONNECTION::NONE;
+        default: return ZONE_CONNECTION::THERMAL;
+        }
+    }
+
+    bool ShouldRemoveIslands() const { return m_removeIslandsCheck->GetValue(); }
+    bool ShouldReplaceExisting() const { return m_replaceExistingCheck->GetValue(); }
+
+private:
+    void onConfirm( wxCommandEvent& )
+    {
+        if( !GetSelectedLayers().any() )
+        {
+            wxMessageBox( wxString::FromUTF8( "请至少勾选一个需要铺铜的铜层。" ),
+                          wxString::FromUTF8( "提示" ), wxOK | wxICON_WARNING, this );
+            return;
+        }
+
+        double val = 0.0;
+
+        if( !m_clearanceInput->GetValue().ToDouble( &val ) || val <= 0.0 )
+        {
+            wxMessageBox( wxString::FromUTF8( "请输入有效的电气间距数值（毫米）。" ),
+                          wxString::FromUTF8( "提示" ), wxOK | wxICON_WARNING, this );
+            m_clearanceInput->SetFocus();
+            return;
+        }
+
+        if( !m_minWidthInput->GetValue().ToDouble( &val ) || val <= 0.0 )
+        {
+            wxMessageBox( wxString::FromUTF8( "请输入有效的最小铜宽数值（毫米）。" ),
+                          wxString::FromUTF8( "提示" ), wxOK | wxICON_WARNING, this );
+            m_minWidthInput->SetFocus();
+            return;
+        }
+
+        EndModal( wxID_OK );
+    }
+
+    BOARD*                                         m_board;
+    std::vector<NETINFO_ITEM*>                     m_nets;
+    wxChoice*                                      m_netChoice            = nullptr;
+    std::vector<std::pair<PCB_LAYER_ID, wxCheckBox*>> m_layerChecks;
+    wxTextCtrl*                                    m_clearanceInput       = nullptr;
+    wxTextCtrl*                                    m_minWidthInput        = nullptr;
+    wxChoice*                                      m_connChoice           = nullptr;
+    wxCheckBox*                                    m_removeIslandsCheck   = nullptr;
+    wxCheckBox*                                    m_replaceExistingCheck = nullptr;
+};
+
+} // namespace
+
+
+void DRAWING_TOOL::RunOneClickCopperPour( PCB_EDIT_FRAME* aFrame )
+{
+    if( !aFrame || !aFrame->GetBoard() )
+        return;
+
+    BOARD* board = aFrame->GetBoard();
+
+    if( TOOL_MANAGER* toolMgr = aFrame->GetToolManager() )
+        toolMgr->DeactivateTool();
+
+    // 1. 提取当前电路板闭合板框轮廓 (Edge.Cuts)
+    SHAPE_POLY_SET boardOutline;
+    bool hasOutline = board->GetBoardPolygonOutlines( boardOutline, false ) && boardOutline.OutlineCount() > 0;
+
+    if( !hasOutline )
+    {
+        BOX2I edgeBox = board->GetBoardEdgesBoundingBox();
+
+        if( edgeBox.GetWidth() > 0 && edgeBox.GetHeight() > 0 )
+        {
+            boardOutline.RemoveAllContours();
+            boardOutline.NewOutline();
+            boardOutline.Append( VECTOR2I( edgeBox.GetLeft(), edgeBox.GetTop() ) );
+            boardOutline.Append( VECTOR2I( edgeBox.GetRight(), edgeBox.GetTop() ) );
+            boardOutline.Append( VECTOR2I( edgeBox.GetRight(), edgeBox.GetBottom() ) );
+            boardOutline.Append( VECTOR2I( edgeBox.GetLeft(), edgeBox.GetBottom() ) );
+            boardOutline.Outline( 0 ).SetClosed( true );
+            hasOutline = true;
+        }
+    }
+
+    if( !hasOutline )
+    {
+        wxMessageBox(
+                wxString::FromUTF8( "当前电路板尚未检测到有效的板框 (Edge.Cuts)。\n"
+                                    "请先点击顶部「放置板框」画好板框，或使用「放置 → 铺铜区域 (矩形)」手动拉框铺铜。" ),
+                wxString::FromUTF8( "一键铺铜 — 提示" ),
+                wxOK | wxICON_INFORMATION, aFrame );
+        return;
+    }
+
+    // 2. 弹出极简一键铺铜确认窗口（默认选中 GND、顶层+底层、0.3mm 间距、花焊盘、移除死铜）
+    LANTU_ONE_CLICK_POUR_DIALOG dlg( aFrame, board );
+
+    if( dlg.ShowModal() != wxID_OK )
+        return;
+
+    const int             netCode         = dlg.GetSelectedNetCode();
+    const LSET            layers          = dlg.GetSelectedLayers();
+    const int             clearanceIU     = dlg.GetClearanceIU();
+    const int             minWidthIU      = dlg.GetMinWidthIU();
+    const ZONE_CONNECTION padConn         = dlg.GetPadConnection();
+    const bool            removeIslands   = dlg.ShouldRemoveIslands();
+    const bool            replaceExisting = dlg.ShouldReplaceExisting();
+
+    BOARD_COMMIT commit( aFrame );
+
+    // 3. 如勾选替换，移除所选铜层上同网络的旧铜皮（单次事务，支持一键 Ctrl+Z 撤销）
+    if( replaceExisting )
+    {
+        std::vector<ZONE*> toRemove;
+
+        for( ZONE* existing : board->Zones() )
+        {
+            if( !existing || existing->GetIsRuleArea() )
+                continue;
+
+            if( existing->GetTeardropAreaType() != TEARDROP_TYPE::TD_NONE )
+                continue;
+
+            bool isThieving = false;
+
+            auto checkThieving = [&]( const auto& aZone )
+            {
+                if constexpr( requires { aZone.GetFillMode(); } )
+                    isThieving = ( aZone.GetFillMode() == ZONE_FILL_MODE::COPPER_THIEVING );
+            };
+            checkThieving( *existing );
+
+            if( isThieving )
+                continue;
+
+            if( existing->GetNetCode() == netCode && ( existing->GetLayerSet() & layers ).any() )
+                toRemove.push_back( existing );
+        }
+
+        for( ZONE* z : toRemove )
+            commit.Remove( z );
+    }
+
+    // 计算未使用的最低优先级，避免与局部高优先级电源铺铜冲突
+    std::set<unsigned> usedPriorities;
+
+    for( ZONE* existing : board->Zones() )
+    {
+        if( existing && !existing->GetIsRuleArea()
+            && existing->GetTeardropAreaType() == TEARDROP_TYPE::TD_NONE
+            && ( existing->GetLayerSet() & LSET::AllCuMask() ).any() )
+        {
+            usedPriorities.insert( existing->GetAssignedPriority() );
+        }
+    }
+
+    unsigned priority = 0;
+
+    for( unsigned p : usedPriorities )
+    {
+        if( priority != p )
+            break;
+
+        ++priority;
+    }
+
+    ZONE_SETTINGS zoneInfo = board->GetDesignSettings().GetDefaultZoneSettings();
+    zoneInfo.m_Layers = layers;
+    zoneInfo.m_LayerProperties.clear();
+    zoneInfo.m_Netcode = netCode;
+    zoneInfo.m_Name = wxEmptyString;
+    zoneInfo.m_ZonePriority = priority;
+    zoneInfo.SetIsRuleArea( false );
+    zoneInfo.SetPadConnection( padConn );
+
+    int createdCount = 0;
+
+    for( int idx = 0; idx < boardOutline.OutlineCount(); ++idx )
+    {
+        const SHAPE_LINE_CHAIN& srcChain = boardOutline.COutline( idx );
+
+        if( srcChain.PointCount() < 3 )
+            continue;
+
+        ZONE* newZone = new ZONE( board );
+        zoneInfo.ExportSetting( *newZone );
+
+        auto applyOverrides = [&]( auto& aZone )
+        {
+            if constexpr( requires { aZone.SetLocalClearance( clearanceIU ); } )
+                aZone.SetLocalClearance( clearanceIU );
+
+            if constexpr( requires { aZone.SetMinThickness( minWidthIU ); } )
+                aZone.SetMinThickness( minWidthIU );
+
+            if constexpr( requires { aZone.SetThermalReliefGap( clearanceIU ); } )
+                aZone.SetThermalReliefGap( clearanceIU );
+
+            if constexpr( requires { aZone.SetIslandRemovalMode( ISLAND_REMOVAL_MODE::ALWAYS ); } )
+            {
+                aZone.SetIslandRemovalMode( removeIslands ? ISLAND_REMOVAL_MODE::ALWAYS
+                                                          : ISLAND_REMOVAL_MODE::NEVER );
+            }
+        };
+        applyOverrides( *newZone );
+
+        SHAPE_POLY_SET* poly = newZone->Outline();
+        poly->NewOutline();
+
+        for( int ptIdx = 0; ptIdx < srcChain.PointCount(); ++ptIdx )
+            poly->Append( srcChain.CPoint( ptIdx ) );
+
+        poly->Outline( 0 ).SetClosed( true );
+        newZone->HatchBorder();
+
+        commit.Add( newZone );
+        ++createdCount;
+    }
+
+    if( createdCount <= 0 )
+        return;
+
+    commit.Push( wxString::FromUTF8( "一键铺铜" ) );
+    aFrame->SetObjectVisible( LAYER_ZONES );
+
+    if( TOOL_MANAGER* toolMgr = aFrame->GetToolManager() )
+    {
+        toolMgr->PostAction( PCB_ACTIONS::zoneDisplayFilled );
+        toolMgr->PostAction( PCB_ACTIONS::zoneFillAll );
+    }
+
+    if( aFrame->GetCanvas() )
+        aFrame->GetCanvas()->SetFocus();
+}
+
+
+int DRAWING_TOOL::drawRectangularZone( const TOOL_EVENT& aEvent )
+{
+    ZONE_CREATE_HELPER::PARAMS params;
+    params.m_keepout    = false;
+    params.m_thieving   = false;
+    params.m_mode       = ZONE_MODE::ADD;
+    params.m_sourceZone = nullptr;
+    params.m_layer      = m_frame->GetActiveLayer();
+
+    // 若当前活跃层不是铜层（例如刚画完板框停留在 Edge.Cuts），自动切回顶层 F.Cu
+    if( !IsCopperLayer( params.m_layer ) )
+    {
+        params.m_layer = F_Cu;
+        m_frame->SetActiveLayer( F_Cu );
+    }
+
+    ZONE_CREATE_HELPER zoneTool( *this, params );
+    TOOL_EVENT         originalEvent = aEvent;
+    SCOPED_TOOL_PUSHER raii( m_frame, originalEvent );
+
+    Activate();
+    m_controls->ShowCursor( true );
+    m_controls->ForceCursorPosition( false );
+
+    auto setCursor =
+            [&]()
+            {
+                m_frame->GetCanvas()->SetCurrentCursor( KICURSOR::PENCIL );
+            };
+
+    setCursor();
+
+    // 对标嘉立创 EDA：先弹出覆铜区属性框（已默认选中 GND），确认后直接两点拉出矩形并自动填充
+    std::unique_ptr<ZONE> activeZone = zoneTool.createNewZone( false );
+
+    if( !activeZone )
+    {
+        m_frame->GetCanvas()->SetCurrentCursor( KICURSOR::ARROW );
+        m_controls->ForceCursorPosition( false );
+        return 0;
+    }
+
+    m_toolMgr->RunAction( ACTIONS::selectionClear );
+
+    PCB_GRID_HELPER grid( m_toolMgr, m_frame->GetMagneticItemsSettings() );
+    EDA_UNITS       userUnits = m_frame->GetUserUnits();
+
+    KIGFX::PREVIEW::TWO_POINT_GEOMETRY_MANAGER twoPointMgr;
+    KIGFX::PREVIEW::TWO_POINT_ASSISTANT        twoPointAsst( twoPointMgr, pcbIUScale, userUnits,
+                                                             KIGFX::PREVIEW::GEOM_SHAPE::RECT );
+
+    PCB_SELECTION preview;
+    m_view->Add( &preview );
+    m_view->Add( &twoPointAsst );
+
+    PCB_SHAPE* rectPreview = nullptr;
+    VECTOR2I   origin( 0, 0 );
+    bool       started = false;
+
+    auto cleanupPreview =
+            [&]()
+            {
+                preview.Clear();
+                m_view->Update( &preview );
+                delete rectPreview;
+                rectPreview = nullptr;
+                twoPointMgr.Reset();
+                m_view->Update( &twoPointAsst );
+                started = false;
+                grid.FullReset();
+                m_controls->SetAutoPan( false );
+                m_controls->CaptureCursor( false );
+            };
+
+    while( TOOL_EVENT* evt = Wait() )
+    {
+        setCursor();
+
+        // 允许同时吸附当前铜层与板框层 (Edge.Cuts)，方便直接对准板框左上角与右下角拉框
+        LSET snapLayers( { activeZone->GetFirstLayer(), Edge_Cuts } );
+        grid.SetSnap( !evt->Modifier( MD_SHIFT ) );
+        grid.SetUseGrid( getView()->GetGAL()->GetGridSnapping() && !evt->DisableGridSnapping() );
+
+        VECTOR2I cursorPos = evt->HasPosition() ? evt->Position() : m_controls->GetMousePosition();
+        cursorPos = GetClampedCoords( grid.ResolveSnap( cursorPos, snapLayers, GRID_GRAPHICS ).position,
+                                      COORDS_PADDING );
+        m_controls->ForceCursorPosition( true, cursorPos );
+
+        if( evt->IsCancelInteractive() || ( started && evt->IsAction( &ACTIONS::undo ) ) )
+        {
+            cleanupPreview();
+            evt->SetPassEvent( false );
+            break;
+        }
+        else if( evt->IsActivate() )
+        {
+            if( evt->IsPointEditor() )
+                continue;
+
+            if( evt->IsMoveTool() )
+                m_frame->PushTool( originalEvent );
+
+            cleanupPreview();
+            break;
+        }
+        else if( evt->IsClick( BUT_RIGHT ) )
+        {
+            if( started )
+            {
+                cleanupPreview();
+                break;
+            }
+
+            m_toolMgr->VetoContextMenuMouseWarp();
+            m_menu->ShowContextMenu( selection() );
+        }
+        else if( evt->IsClick( BUT_LEFT ) || evt->IsDblClick( BUT_LEFT ) )
+        {
+            if( !started )
+            {
+                started = true;
+                origin  = cursorPos;
+
+                twoPointMgr.SetOrigin( origin );
+                twoPointMgr.SetEnd( origin );
+
+                rectPreview = new PCB_SHAPE( m_frame->GetModel() );
+                rectPreview->SetShape( SHAPE_T::RECTANGLE );
+                rectPreview->SetFilled( false );
+                rectPreview->SetLayer( activeZone->GetFirstLayer() );
+                rectPreview->SetStroke( STROKE_PARAMS( pcbIUScale.mmToIU( 0.15 ), LINE_STYLE::DASH ) );
+                rectPreview->SetStart( origin );
+                rectPreview->SetEnd( origin );
+
+                preview.Add( rectPreview );
+
+                if( !m_view->IsLayerVisible( activeZone->GetFirstLayer() ) )
+                {
+                    m_frame->GetAppearancePanel()->SetLayerVisible( activeZone->GetFirstLayer(), true );
+                    m_frame->GetCanvas()->Refresh();
+                }
+
+                m_controls->SetAutoPan( true );
+                m_controls->CaptureCursor( true );
+                m_view->Update( &preview );
+                m_view->Update( &twoPointAsst );
+            }
+            else
+            {
+                VECTOR2I endPt = getClampedDifferenceEnd( origin, cursorPos );
+
+                if( origin.x == endPt.x || origin.y == endPt.y )
+                    continue;
+
+                int x1 = std::min( origin.x, endPt.x );
+                int x2 = std::max( origin.x, endPt.x );
+                int y1 = std::min( origin.y, endPt.y );
+                int y2 = std::max( origin.y, endPt.y );
+
+                SHAPE_POLY_SET* outline = activeZone->Outline();
+                outline->NewOutline();
+                outline->Append( VECTOR2I( x1, y1 ) );
+                outline->Append( VECTOR2I( x2, y1 ) );
+                outline->Append( VECTOR2I( x2, y2 ) );
+                outline->Append( VECTOR2I( x1, y2 ) );
+                outline->Outline( 0 ).SetClosed( true );
+
+                cleanupPreview();
+                zoneTool.commitZone( std::move( activeZone ) );
+                break;
+            }
+        }
+        else if( started && ( evt->IsMotion() || evt->IsDrag( BUT_LEFT ) ) )
+        {
+            VECTOR2I endPt = getClampedDifferenceEnd( origin, cursorPos );
+            twoPointMgr.SetEnd( endPt );
+            rectPreview->SetStart( origin );
+            rectPreview->SetEnd( endPt );
+            m_view->Update( &preview );
+            m_view->Update( &twoPointAsst );
+        }
+        else if( evt->IsAction( &ACTIONS::updateUnits ) )
+        {
+            if( frame()->GetUserUnits() != userUnits )
+            {
+                userUnits = frame()->GetUserUnits();
+                twoPointAsst.SetUnits( userUnits );
+                m_view->Update( &twoPointAsst );
+            }
+
+            evt->SetPassEvent();
+        }
+        else if( started && ( ZONE_FILLER_TOOL::IsZoneFillAction( evt )
+                              || evt->IsAction( &ACTIONS::redo ) ) )
+        {
+            wxBell();
+        }
+        else
+        {
+            evt->SetPassEvent();
+        }
+    }
+
+    cleanupPreview();
+    m_view->Remove( &twoPointAsst );
+    m_view->Remove( &preview );
+
+    m_frame->GetCanvas()->SetCurrentCursor( KICURSOR::ARROW );
+    m_controls->ForceCursorPosition( false );
+    controls()->SetAutoPan( false );
+    m_controls->CaptureCursor( false );
+    return 0;
+}
+
+
 int DRAWING_TOOL::DrawZone( const TOOL_EVENT& aEvent )
 {
     if( m_isFootprintEditor && !m_frame->GetModel() )
@@ -3597,6 +4318,16 @@ int DRAWING_TOOL::DrawZone( const TOOL_EVENT& aEvent )
         drawMode = MODE::STITCH;
 
     SCOPED_DRAW_MODE scopedDrawMode( m_mode, drawMode );
+
+    const bool rectZoneMode = m_nextZoneRectangular && drawMode == MODE::ZONE
+                              && zoneMode == ZONE_MODE::ADD && !drawingThieving;
+    m_nextZoneRectangular = false;
+
+    if( rectZoneMode )
+    {
+        m_frame->SetObjectVisible( LAYER_ZONES );
+        return drawRectangularZone( aEvent );
+    }
 
     // get a source zone, if we need one. We need it for:
     // ZONE_MODE::CUTOUT (adding a hole to the source zone)

@@ -94,6 +94,18 @@ int InvokeCopperZonesEditor( PCB_BASE_FRAME* aCaller, ZONE* aZone, ZONE_SETTINGS
     switch( dlg.GetReturnValue() )
     {
     case DIALOG_COPPER_ZONE::COPPER_ZONE_OK:
+        // LantuEDA: 修改已有覆铜区属性点击确定后，自动重新灌铜填充
+        if( aZone && !aZone->GetIsRuleArea() && !aZone->GetParentFootprint()
+            && aCaller && aCaller->GetToolManager() )
+        {
+            aCaller->CallAfter(
+                    [aCaller]()
+                    {
+                        if( aCaller->GetToolManager() )
+                            aCaller->GetToolManager()->PostAction( PCB_ACTIONS::zoneFillAll );
+                    } );
+        }
+
         return wxID_OK;
 
     case DIALOG_COPPER_ZONE::COPPER_ZONE_OPEN_ZONE_MANAGER:
