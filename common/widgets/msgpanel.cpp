@@ -22,8 +22,11 @@
 #include <widgets/msgpanel.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -35,11 +38,18 @@
 #include <wx/dcscreen.h>
 #include <wx/dialog.h>
 #include <wx/menu.h>
+#include <wx/panel.h>
 #include <wx/settings.h>
 #include <wx/sizer.h>
+#include <wx/stattext.h>
 #include <wx/textctrl.h>
 #include <wx/timer.h>
 #include <wx/toplevel.h>
+#include <wx/utils.h>
+
+#if wxUSE_WEBVIEW
+#include <wx/webview.h>
+#endif
 
 #include <advanced_config.h>
 #include <eda_base_frame.h>
@@ -49,6 +59,10 @@
 
 namespace
 {
+
+constexpr int ACTION_BTN_NONE      = 0;
+constexpr int ACTION_BTN_DETAIL    = 1;
+constexpr int ACTION_BTN_DATASHEET = 2;
 
 struct MSG_ITEM_GEOM
 {
@@ -73,11 +87,20 @@ struct MSG_PANEL_UX_STATE
     int                        hoverIndex = -1;
     int                        selectedIndex = -1;
     int                        hoverNavBtn = 0; // -1 = left arrow, 1 = right arrow, 0 = none
+    int                        hoverActionBtn = ACTION_BTN_NONE;
+    int                        pressedActionBtn = ACTION_BTN_NONE;
     bool                       isDragging = false;
     int                        dragStartX = 0;
     int                        dragStartScrollX = 0;
     wxString                   toastText;
     wxTimer                    toastTimer;
+
+    // LantuEDA quick action metadata extracted from MsgPanel items
+    wxString                   partCode;      // e.g. C52953270
+    wxString                   partQuery;     // primary search keyword (prefer LCSC code, fallback model/value)
+    wxString                   partModel;     // e.g. MX3.0-2x3PWZ
+    wxString                   partFootprint; // e.g. CONN-TH_6P-P3.00_43045-0600 or Through Hole,Right Angle,P=3mm
+    wxString                   datasheetUrl;  // explicit URL or LantuBOM OSS PDF URL
 };
 
 static std::unordered_map<const EDA_MSG_PANEL*, std::unique_ptr<MSG_PANEL_UX_STATE>> s_uxStates;
@@ -117,6 +140,137 @@ static wxString truncateForMenuLabel( const wxString& aStr, size_t aMaxChars = 3
         return clean.Left( aMaxChars ) + wxS( "..." );
 
     return clean;
+}
+
+
+static wxString urlEncodeUtf8( const wxString& aText )
+{
+    std::string utf8( aText.utf8_str().data() );
+    std::string encoded;
+    encoded.reserve( utf8.size() * 3 );
+
+    for( unsigned char ch : utf8 )
+    {
+        if( std::isalnum( ch ) || ch == '-' || ch == '_' || ch == '.' || ch == '~' )
+        {
+            encoded.push_back( static_cast<char>( ch ) );
+        }
+        else
+        {
+            char buf[4];
+            std::snprintf( buf, sizeof( buf ), "%%%02X", static_cast<unsigned int>( ch ) );
+            encoded.append( buf );
+        }
+    }
+
+    return wxString::FromUTF8( encoded.c_str() );
+}
+
+
+static wxString escapeJsStringLiteral( const wxString& aText )
+{
+    wxString out;
+    out.reserve( aText.Length() + 16 );
+
+    for( size_t i = 0; i < aText.Length(); ++i )
+    {
+        wxUniChar ch = aText[i];
+
+        if( ch == '\\' )
+            out += wxS( "\\\\" );
+        else if( ch == '\'' )
+            out += wxS( "\\'" );
+        else if( ch == '"' )
+            out += wxS( "\\\"" );
+        else if( ch == '\r' )
+            out += wxS( "\\r" );
+        else if( ch == '\n' )
+            out += wxS( "\\n" );
+        else
+            out += ch;
+    }
+
+    return out;
+}
+
+
+static wxString buildLantuSearchUrl( const wxString& aQuery )
+{
+    wxString encoded = urlEncodeUtf8( aQuery.Strip( wxString::both ) );
+    return wxS( "https://lantubom.com/search?action=select_symbol&mode=detail&keyword=" )
+           + encoded + wxS( "&q=" ) + encoded;
+}
+
+
+static wxString extractStrictLcscCode( const wxString& aRaw )
+{
+    wxString s = aRaw.Strip( wxString::both );
+
+    if( s.Length() < 5 || s.Length() > 11 )
+        return wxEmptyString;
+
+    wxUniChar first = s[0];
+    if( first != 'C' && first != 'c' )
+        return wxEmptyString;
+
+    for( size_t i = 1; i < s.Length(); ++i )
+    {
+        if( s[i] < '0' || s[i] > '9' )
+            return wxEmptyString;
+    }
+
+    return s.Upper();
+}
+
+
+static wxString extractLcscCodeFromComposite( const wxString& aText )
+{
+    wxString direct = extractStrictLcscCode( aText );
+    if( !direct.IsEmpty() )
+        return direct;
+
+    // Match LantuBOM:C52953270 or LantuBOM:C52953270_CONN-TH_...
+    wxString upper = aText.Upper();
+    int      pos   = upper.Find( wxS( "LANTUBOM:C" ) );
+
+    if( pos != wxNOT_FOUND )
+    {
+        size_t start = static_cast<size_t>( pos ) + 9; // points at 'C'
+        size_t end   = start + 1;
+
+        while( end < upper.Length() && upper[end] >= '0' && upper[end] <= '9' )
+            ++end;
+
+        wxString cand = upper.Mid( start, end - start );
+        if( !extractStrictLcscCode( cand ).IsEmpty() )
+            return cand;
+    }
+
+    return wxEmptyString;
+}
+
+
+static wxString cleanFootprintForSearch( const wxString& aRaw )
+{
+    wxString fp = aRaw.Strip( wxString::both );
+
+    if( fp.IsEmpty() || fp == wxS( "~" ) )
+        return wxEmptyString;
+
+    int colonPos = fp.Find( ':' );
+    if( colonPos != wxNOT_FOUND )
+        fp = fp.Mid( static_cast<size_t>( colonPos ) + 1 ).Strip( wxString::both );
+
+    // Strip leading C52953270_ prefix from LantuBOM footprint names like C52953270_CONN-TH_6P-P3.00_43045-0600
+    int underPos = fp.Find( '_' );
+    if( underPos != wxNOT_FOUND )
+    {
+        wxString prefix = fp.Left( static_cast<size_t>( underPos ) );
+        if( !extractStrictLcscCode( prefix ).IsEmpty() )
+            fp = fp.Mid( static_cast<size_t>( underPos ) + 1 ).Strip( wxString::both );
+    }
+
+    return fp;
 }
 
 
@@ -179,6 +333,132 @@ static void parseMsgItemContent( const wxString& aUpper, const wxString& aLower,
 }
 
 
+static void refreshPartQuickInfo( MSG_PANEL_UX_STATE& aState )
+{
+    aState.partCode.Clear();
+    aState.partQuery.Clear();
+    aState.partModel.Clear();
+    aState.partFootprint.Clear();
+    aState.datasheetUrl.Clear();
+
+    bool     hasRefDes = false;
+    wxString fallbackValue;
+
+    auto inspectPair = [&]( const wxString& aKeyRaw, const wxString& aValRaw )
+    {
+        wxString key = aKeyRaw.Strip( wxString::both );
+        wxString val = aValRaw.Strip( wxString::both );
+
+        if( val.IsEmpty() )
+            return;
+
+        wxString keyLower = key.Lower();
+
+        // 1. Detect explicit datasheet URL
+        if( ( key == wxString( L"\u6570\u636E\u624B\u518C" ) // 数据手册
+              || keyLower == wxS( "datasheet" ) )
+            && ( val.StartsWith( wxS( "http://" ) ) || val.StartsWith( wxS( "https://" ) ) ) )
+        {
+            aState.datasheetUrl = val;
+        }
+
+        // 2. Detect Reference / 位号 (identifies a component vs wire/track/via)
+        if( key == wxString( L"\u4F4D\u53F7" ) // 位号
+            || keyLower == wxS( "reference" )
+            || keyLower == wxS( "ref" )
+            || keyLower == wxS( "footprint" ) )
+        {
+            hasRefDes = true;
+        }
+
+        // 3. Detect LCSC / 编号
+        if( key == wxString( L"\u7F16\u53F7" )             // 编号
+            || key == wxString( L"\u4F9B\u5E94\u5546\u7F16\u53F7" ) // 供应商编号
+            || key == wxString( L"\u5546\u57CE\u7F16\u53F7" )       // 商城编号
+            || key == wxString( L"\u6599\u53F7" )                   // 料号
+            || keyLower == wxS( "lcsc" )
+            || keyLower == wxS( "lcsc part" )
+            || keyLower == wxS( "supplier part" ) )
+        {
+            wxString code = extractStrictLcscCode( val );
+            if( !code.IsEmpty() )
+                aState.partCode = code;
+            else if( aState.partCode.IsEmpty() && val != wxS( "~" ) )
+                aState.partCode = val;
+        }
+
+        // 4. Also extract LCSC code embedded in LantuBOM:C52953270...
+        if( aState.partCode.IsEmpty() )
+        {
+            wxString embedded = extractLcscCodeFromComposite( val );
+            if( !embedded.IsEmpty() )
+                aState.partCode = embedded;
+        }
+
+        // 5. Detect Model / MPN
+        if( key == wxString( L"\u578B\u53F7" )                       // 型号
+            || key == wxString( L"\u5236\u9020\u5546\u7F16\u53F7" )  // 制造商编号
+            || keyLower == wxS( "mpn" )
+            || keyLower == wxS( "part number" ) )
+        {
+            if( aState.partModel.IsEmpty() && val != wxS( "~" ) )
+                aState.partModel = val;
+        }
+
+        // 6. Detect Value / 数值 as fallback keyword for non-LCSC components
+        if( key == wxString( L"\u6570\u503C" ) // 数值
+            || key == wxString( L"\u503C" )    // 值
+            || keyLower == wxS( "value" ) )
+        {
+            if( fallbackValue.IsEmpty() && val != wxS( "~" ) )
+                fallbackValue = val;
+        }
+
+        // 7. Detect Footprint / 封装 (for same-package alternative search)
+        if( key == wxString( L"\u5C01\u88C5" )                 // 封装
+            || key == wxString( L"\u5C01\u88C5\u89C4\u683C" )  // 封装规格
+            || keyLower == wxS( "footprint" )
+            || keyLower == wxS( "package" ) )
+        {
+            wxString cleanedFp = cleanFootprintForSearch( val );
+            if( !cleanedFp.IsEmpty() && aState.partFootprint.IsEmpty() )
+                aState.partFootprint = cleanedFp;
+        }
+    };
+
+    for( const MSG_ITEM_GEOM& it : aState.geoms )
+    {
+        wxString t1, v1, t2, v2;
+        parseMsgItemContent( it.upperText, it.lowerText, t1, v1, t2, v2 );
+        inspectPair( t1, v1 );
+        inspectPair( t2, v2 );
+    }
+
+    if( !aState.partCode.IsEmpty() )
+    {
+        aState.partQuery = aState.partCode;
+    }
+    else if( hasRefDes )
+    {
+        if( !aState.partModel.IsEmpty() )
+            aState.partQuery = aState.partModel;
+        else if( !fallbackValue.IsEmpty() )
+            aState.partQuery = fallbackValue;
+    }
+
+    // If no explicit datasheet URL was provided in MsgPanel, synthesize LantuBOM OSS PDF URL for LCSC codes
+    if( aState.datasheetUrl.IsEmpty() )
+    {
+        wxString strictLcsc = extractStrictLcscCode( aState.partCode );
+        if( !strictLcsc.IsEmpty() )
+        {
+            aState.datasheetUrl = wxS( "https://oss.lantubom.com/libs/datasheet/" )
+                                  + strictLcsc + wxS( "/" ) + strictLcsc + wxS( ".pdf" );
+        }
+    }
+}
+
+
 static std::vector<wxString> splitSpecTokens( const wxString& aText )
 {
     std::vector<wxString> tokens;
@@ -213,14 +493,98 @@ static std::vector<wxString> splitSpecTokens( const wxString& aText )
 }
 
 
+static void computeActionButtonRects( EDA_MSG_PANEL* aPanel, const MSG_PANEL_UX_STATE& aState,
+                                      wxRect& outDetailRect, wxRect& outDatasheetRect,
+                                      int& outActionAreaW )
+{
+    outDetailRect    = wxRect();
+    outDatasheetRect = wxRect();
+    outActionAreaW   = 0;
+
+    const bool hasDetail    = !aState.partQuery.IsEmpty();
+    const bool hasDatasheet = !aState.datasheetUrl.IsEmpty();
+
+    if( !hasDetail && !hasDatasheet )
+        return;
+
+    const wxSize sz = aPanel->GetClientSize();
+    if( sz.x <= 0 || sz.y <= 0 )
+        return;
+
+    wxFont font = KIUI::GetControlFont( aPanel );
+
+    const int padR    = aPanel->FromDIP( 8 );
+    const int padL    = aPanel->FromDIP( 10 );
+    const int gap     = aPanel->FromDIP( 6 );
+    const int textPad = aPanel->FromDIP( 16 );
+    const int btnH    = std::max( aPanel->FromDIP( 20 ), std::min( sz.y - aPanel->FromDIP( 6 ), aPanel->FromDIP( 26 ) ) );
+    const int btnY    = std::max( 1, ( sz.y - btnH ) / 2 );
+
+    int rightX = sz.x - padR;
+
+    auto measureBtnW = [&]( const wxString& aLabel )
+    {
+        int tw = 0, th = 0;
+        aPanel->GetTextExtent( aLabel, &tw, &th, nullptr, nullptr, &font );
+        return tw + textPad;
+    };
+
+    if( hasDatasheet )
+    {
+        // 数据手册
+        int w = measureBtnW( wxString( L"\u6570\u636E\u624B\u518C" ) );
+        rightX -= w;
+        outDatasheetRect = wxRect( rightX, btnY, w, btnH );
+        rightX -= gap;
+    }
+
+    if( hasDetail )
+    {
+        // 器件详情
+        int w = measureBtnW( wxString( L"\u5668\u4EF6\u8BE6\u60C5" ) );
+        rightX -= w;
+        outDetailRect = wxRect( rightX, btnY, w, btnH );
+        rightX -= gap;
+    }
+
+    int leftMostBtnX = hasDetail ? outDetailRect.x : outDatasheetRect.x;
+    outActionAreaW   = std::min( sz.x, std::max( 0, sz.x - leftMostBtnX + padL ) );
+}
+
+
+static int getContentRightX( EDA_MSG_PANEL* aPanel, const MSG_PANEL_UX_STATE& aState )
+{
+    wxRect detailRect, dsRect;
+    int    actionW = 0;
+    computeActionButtonRects( aPanel, aState, detailRect, dsRect, actionW );
+    return std::max( 0, aPanel->GetClientSize().x - actionW );
+}
+
+
+static int hitTestActionButton( EDA_MSG_PANEL* aPanel, const MSG_PANEL_UX_STATE& aState, const wxPoint& aPt )
+{
+    wxRect detailRect, dsRect;
+    int    actionW = 0;
+    computeActionButtonRects( aPanel, aState, detailRect, dsRect, actionW );
+
+    if( !detailRect.IsEmpty() && detailRect.Contains( aPt ) )
+        return ACTION_BTN_DETAIL;
+
+    if( !dsRect.IsEmpty() && dsRect.Contains( aPt ) )
+        return ACTION_BTN_DATASHEET;
+
+    return ACTION_BTN_NONE;
+}
+
+
 static int getMaxScrollX( EDA_MSG_PANEL* aPanel, const MSG_PANEL_UX_STATE& aState )
 {
-    int clientW = aPanel->GetClientSize().x;
+    int availW = getContentRightX( aPanel, aState );
 
-    if( clientW <= 0 || aState.totalWidth <= clientW )
+    if( availW <= 0 || aState.totalWidth <= availW )
         return 0;
 
-    return aState.totalWidth - clientW + aPanel->FromDIP( 28 );
+    return aState.totalWidth - availW + aPanel->FromDIP( 28 );
 }
 
 
@@ -238,14 +602,19 @@ static void clampScrollX( EDA_MSG_PANEL* aPanel, MSG_PANEL_UX_STATE& aState )
 
 static int hitTestNavButton( EDA_MSG_PANEL* aPanel, const MSG_PANEL_UX_STATE& aState, const wxPoint& aPt )
 {
-    wxSize sz = aPanel->GetClientSize();
-    int    navW = aPanel->FromDIP( 22 );
-    int    maxScroll = getMaxScrollX( aPanel, aState );
+    wxSize sz            = aPanel->GetClientSize();
+    int    contentRightX = getContentRightX( aPanel, aState );
+    int    navW          = aPanel->FromDIP( 22 );
+    int    maxScroll     = getMaxScrollX( aPanel, aState );
+
+    if( aPt.x < 0 || aPt.x >= contentRightX )
+        return 0;
 
     if( aState.scrollX > 0 && wxRect( 0, 0, navW, sz.y ).Contains( aPt ) )
         return -1;
 
-    if( maxScroll > 0 && aState.scrollX < maxScroll && wxRect( sz.x - navW, 0, navW, sz.y ).Contains( aPt ) )
+    if( maxScroll > 0 && aState.scrollX < maxScroll
+        && wxRect( std::max( 0, contentRightX - navW ), 0, navW, sz.y ).Contains( aPt ) )
         return 1;
 
     return 0;
@@ -254,9 +623,10 @@ static int hitTestNavButton( EDA_MSG_PANEL* aPanel, const MSG_PANEL_UX_STATE& aS
 
 static int hitTestItem( EDA_MSG_PANEL* aPanel, const MSG_PANEL_UX_STATE& aState, const wxPoint& aPt )
 {
-    wxSize sz = aPanel->GetClientSize();
+    wxSize sz            = aPanel->GetClientSize();
+    int    contentRightX = getContentRightX( aPanel, aState );
 
-    if( aPt.y < 0 || aPt.y > sz.y )
+    if( aPt.y < 0 || aPt.y > sz.y || aPt.x < 0 || aPt.x >= contentRightX )
         return -1;
 
     const int padHalf = aPanel->FromDIP( 6 );
@@ -274,8 +644,27 @@ static int hitTestItem( EDA_MSG_PANEL* aPanel, const MSG_PANEL_UX_STATE& aState,
 }
 
 
-static void updateHoverTooltip( EDA_MSG_PANEL* aPanel, const MSG_PANEL_UX_STATE& aState, int aItemIndex )
+static void updateHoverTooltip( EDA_MSG_PANEL* aPanel, const MSG_PANEL_UX_STATE& aState,
+                                int aItemIndex, int aActionBtn )
 {
+    if( aActionBtn == ACTION_BTN_DETAIL )
+    {
+        // 点击查看 LantuBOM 云端完整参数、实物图与库存:
+        aPanel->SetToolTip(
+                wxString( L"\u70B9\u51FB\u67E5\u770B LantuBOM \u4E91\u7AEF\u5B8C\u6574\u53C2\u6570\u3001\u5B9E\u7269\u56FE\u4E0E\u5E93\u5B58: " )
+                + aState.partQuery );
+        return;
+    }
+
+    if( aActionBtn == ACTION_BTN_DATASHEET )
+    {
+        // 点击在默认浏览器中打开数据手册:
+        aPanel->SetToolTip(
+                wxString( L"\u70B9\u51FB\u5728\u9ED8\u8BA4\u6D4F\u89C8\u5668\u4E2D\u6253\u5F00\u6570\u636E\u624B\u518C: " )
+                + aState.datasheetUrl );
+        return;
+    }
+
     if( aItemIndex < 0 || static_cast<size_t>( aItemIndex ) >= aState.geoms.size() )
     {
         aPanel->UnsetToolTip();
@@ -314,12 +703,19 @@ static void updateHoverTooltip( EDA_MSG_PANEL* aPanel, const MSG_PANEL_UX_STATE&
 }
 
 
+static void showToast( EDA_MSG_PANEL* aPanel, MSG_PANEL_UX_STATE& aState, const wxString& aText )
+{
+    aState.toastText = aText;
+    aPanel->Refresh();
+    aState.toastTimer.StartOnce( 1400 );
+}
+
+
 static void showCopyToast( EDA_MSG_PANEL* aPanel, MSG_PANEL_UX_STATE& aState, const wxString& aCopiedText )
 {
     // ✓ 已复制:
-    aState.toastText = wxString( L"\u2713 \u5DF2\u590D\u5236: " ) + truncateForMenuLabel( aCopiedText, 24 );
-    aPanel->Refresh();
-    aState.toastTimer.StartOnce( 1400 );
+    showToast( aPanel, aState,
+               wxString( L"\u2713 \u5DF2\u590D\u5236: " ) + truncateForMenuLabel( aCopiedText, 24 ) );
 }
 
 
@@ -338,6 +734,394 @@ static void restoreCanvasFocus( EDA_MSG_PANEL* aPanel )
 
         parent = parent->GetParent();
     }
+}
+
+
+#if wxUSE_WEBVIEW
+// =========================================================================
+// LantuEDA: 独立的「元器件详情」内嵌 WebView 弹窗（不干扰按 A 键的选型放置列表）
+// =========================================================================
+class DIALOG_LANTU_PART_DETAIL : public wxDialog
+{
+public:
+    static DIALOG_LANTU_PART_DETAIL* GetOrCreate( wxWindow* aParent )
+    {
+        auto& cache = getCache();
+        auto  it    = cache.find( aParent );
+
+        if( it != cache.end() && it->second )
+            return it->second;
+
+        auto* dlg = new DIALOG_LANTU_PART_DETAIL( aParent );
+        cache[aParent] = dlg;
+        return dlg;
+    }
+
+    static void ShowForPart( EDA_MSG_PANEL* aMsgPanel, const MSG_PANEL_UX_STATE& aState )
+    {
+        if( aState.partQuery.IsEmpty() )
+            return;
+
+        wxWindow* topParent = wxGetTopLevelParent( aMsgPanel );
+        wxWindow* owner     = topParent ? topParent : static_cast<wxWindow*>( aMsgPanel );
+
+        DIALOG_LANTU_PART_DETAIL* dlg = GetOrCreate( owner );
+        dlg->OpenPart( aState.partQuery, aState.partCode, aState.partModel,
+                       aState.partFootprint, aState.datasheetUrl );
+    }
+
+    explicit DIALOG_LANTU_PART_DETAIL( wxWindow* aParent ) :
+            // 蓝兔智营 - 元器件详情
+            wxDialog( aParent, wxID_ANY, wxString( L"\u84DD\u5154\u667A\u8425 - \u5143\u5668\u4EF6\u8BE6\u60C5" ),
+                      wxDefaultPosition, wxSize( 1200, 800 ),
+                      wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER | wxMAXIMIZE_BOX ),
+            m_ownerKey( aParent ),
+            m_webView( nullptr ),
+            m_headerLabel( nullptr ),
+            m_btnCurrentPart( nullptr ),
+            m_btnSameFootprint( nullptr ),
+            m_btnDatasheet( nullptr ),
+            m_btnCopyCode( nullptr ),
+            m_btnOpenBrowser( nullptr ),
+            m_pageLoaded( false ),
+            m_pageLoadFailed( false )
+    {
+        auto* rootSizer = new wxBoxSizer( wxVERTICAL );
+
+        // 顶部快捷栏：当前器件信息 + 查当前料号 / 搜同封装 / 打开数据手册 / 复制编号 / 浏览器打开
+        auto* topBar   = new wxPanel( this, wxID_ANY );
+        auto* barSizer = new wxBoxSizer( wxHORIZONTAL );
+
+        m_headerLabel = new wxStaticText( topBar, wxID_ANY, wxEmptyString );
+        wxFont boldFont = m_headerLabel->GetFont();
+        boldFont.SetWeight( wxFONTWEIGHT_BOLD );
+        m_headerLabel->SetFont( boldFont );
+
+        // 查当前料号 / 搜同封装 / 打开数据手册 (PDF) / 复制编号 / 浏览器打开
+        m_btnCurrentPart   = new wxButton( topBar, wxID_ANY, wxString( L"\u67E5\u5F53\u524D\u6599\u53F7" ),
+                                           wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT );
+        m_btnSameFootprint = new wxButton( topBar, wxID_ANY, wxString( L"\u641C\u540C\u5C01\u88C5" ),
+                                           wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT );
+        m_btnDatasheet     = new wxButton( topBar, wxID_ANY, wxString( L"\u6253\u5F00\u6570\u636E\u624B\u518C (PDF)" ),
+                                           wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT );
+        m_btnCopyCode      = new wxButton( topBar, wxID_ANY, wxString( L"\u590D\u5236\u7F16\u53F7" ),
+                                           wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT );
+        m_btnOpenBrowser   = new wxButton( topBar, wxID_ANY, wxString( L"\u6D4F\u89C8\u5668\u6253\u5F00" ),
+                                           wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT );
+
+        barSizer->Add( m_headerLabel, 1, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, FromDIP( 8 ) );
+        barSizer->Add( m_btnCurrentPart, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP( 6 ) );
+        barSizer->Add( m_btnSameFootprint, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP( 6 ) );
+        barSizer->Add( m_btnDatasheet, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP( 6 ) );
+        barSizer->Add( m_btnCopyCode, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP( 6 ) );
+        barSizer->Add( m_btnOpenBrowser, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP( 8 ) );
+
+        topBar->SetSizer( barSizer );
+        rootSizer->Add( topBar, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP( 6 ) );
+
+        m_webView = wxWebView::New( this, wxID_ANY, wxS( "about:blank" ) );
+
+        if( m_webView )
+        {
+            rootSizer->Add( m_webView, 1, wxEXPAND, 0 );
+            m_webView->EnableAccessToDevTools( true );
+
+            Bind( wxEVT_WEBVIEW_NEWWINDOW, &DIALOG_LANTU_PART_DETAIL::onNewWindow, this );
+            Bind( wxEVT_WEBVIEW_LOADED, &DIALOG_LANTU_PART_DETAIL::onWebLoaded, this );
+            Bind( wxEVT_WEBVIEW_ERROR, &DIALOG_LANTU_PART_DETAIL::onWebError, this );
+        }
+
+        m_btnCurrentPart->Bind( wxEVT_BUTTON, [this]( wxCommandEvent& ) {
+            if( !m_partQuery.IsEmpty() )
+                navigateToQuery( m_partQuery, true );
+        } );
+
+        m_btnSameFootprint->Bind( wxEVT_BUTTON, [this]( wxCommandEvent& ) {
+            if( !m_partFootprint.IsEmpty() )
+                navigateToQuery( m_partFootprint, true );
+        } );
+
+        m_btnDatasheet->Bind( wxEVT_BUTTON, [this]( wxCommandEvent& ) {
+            if( !m_datasheetUrl.IsEmpty() )
+                wxLaunchDefaultBrowser( m_datasheetUrl );
+        } );
+
+        m_btnCopyCode->Bind( wxEVT_BUTTON, [this]( wxCommandEvent& ) {
+            wxString toCopy = !m_partCode.IsEmpty() ? m_partCode : m_partQuery;
+            copyStringToClipboard( toCopy );
+        } );
+
+        m_btnOpenBrowser->Bind( wxEVT_BUTTON, [this]( wxCommandEvent& ) {
+            wxString targetUrl = !m_currentUrl.IsEmpty() ? m_currentUrl : buildLantuSearchUrl( m_partQuery );
+            wxLaunchDefaultBrowser( targetUrl );
+        } );
+
+        Bind( wxEVT_CLOSE_WINDOW, &DIALOG_LANTU_PART_DETAIL::onCloseWindow, this );
+        Bind( wxEVT_SHOW, &DIALOG_LANTU_PART_DETAIL::onShow, this );
+        Bind( wxEVT_CHAR_HOOK, &DIALOG_LANTU_PART_DETAIL::onCharHook, this );
+
+        SetSizer( rootSizer );
+        CentreOnParent();
+    }
+
+    ~DIALOG_LANTU_PART_DETAIL() override
+    {
+        auto& cache = getCache();
+        auto  it    = cache.find( m_ownerKey );
+
+        if( it != cache.end() && it->second == this )
+            cache.erase( it );
+    }
+
+    void OpenPart( const wxString& aQuery, const wxString& aPartCode, const wxString& aPartModel,
+                   const wxString& aFootprint, const wxString& aDatasheetUrl )
+    {
+        m_partQuery     = aQuery.Strip( wxString::both );
+        m_partCode      = aPartCode.Strip( wxString::both );
+        m_partModel     = aPartModel.Strip( wxString::both );
+        m_partFootprint = aFootprint.Strip( wxString::both );
+        m_datasheetUrl  = aDatasheetUrl.Strip( wxString::both );
+
+        // 拼接顶部标题文案
+        wxString titleDesc;
+        if( !m_partModel.IsEmpty() && !m_partCode.IsEmpty() && m_partModel != m_partCode )
+            titleDesc = m_partModel + wxS( " (" ) + m_partCode + wxS( ")" );
+        else
+            titleDesc = m_partQuery;
+
+        if( !m_partFootprint.IsEmpty() )
+            titleDesc += wxS( "  |  " ) + m_partFootprint;
+
+        // 当前器件:
+        m_headerLabel->SetLabel( wxString( L"\u5F53\u524D\u5668\u4EF6: " ) + titleDesc );
+        m_btnSameFootprint->Show( !m_partFootprint.IsEmpty() );
+        m_btnDatasheet->Show( !m_datasheetUrl.IsEmpty() );
+        Layout();
+
+        if( !m_webView )
+        {
+            wxLaunchDefaultBrowser( buildLantuSearchUrl( m_partQuery ) );
+            return;
+        }
+
+        navigateToQuery( m_partQuery, false );
+
+        if( !IsShown() )
+            Show();
+
+        if( IsIconized() )
+            Iconize( false );
+
+        Raise();
+    }
+
+private:
+    static std::unordered_map<wxWindow*, DIALOG_LANTU_PART_DETAIL*>& getCache()
+    {
+        static auto* s_cache = new std::unordered_map<wxWindow*, DIALOG_LANTU_PART_DETAIL*>();
+        return *s_cache;
+    }
+
+    void navigateToQuery( const wxString& aQuery, bool aForceReload )
+    {
+        wxString cleanQuery = aQuery.Strip( wxString::both );
+        if( cleanQuery.IsEmpty() || !m_webView )
+            return;
+
+        wxString targetUrl = buildLantuSearchUrl( cleanQuery );
+        m_pendingQuery     = cleanQuery;
+        m_currentUrl       = targetUrl;
+
+        wxString curUrl = m_webView->GetCurrentURL();
+        bool onSearchPage = m_pageLoaded && !m_pageLoadFailed
+                            && curUrl.Contains( wxS( "lantubom.com/search" ) );
+
+        if( !aForceReload && onSearchPage && cleanQuery == m_lastExecutedQuery )
+            return;
+
+        if( onSearchPage )
+        {
+            // 已停留在商城搜索页：直接原地触发 React 搜索，无需整页刷新
+            runAutoSearchScript( cleanQuery );
+            m_lastExecutedQuery = cleanQuery;
+        }
+        else
+        {
+            m_pageLoadFailed    = false;
+            m_lastExecutedQuery = cleanQuery;
+            m_webView->LoadURL( targetUrl );
+        }
+    }
+
+    void runAutoSearchScript( const wxString& aQuery )
+    {
+        if( !m_webView || aQuery.IsEmpty() )
+            return;
+
+        wxString escapedKw = escapeJsStringLiteral( aQuery );
+
+        // 兼容 React/Next.js 受控输入框：若页面未通过 URL 参数自动填入，则自动填入并点击搜索按钮
+        wxString js = wxString::Format(
+                wxS( "(function(){"
+                     "var kw='%s';"
+                     "var tries=0;"
+                     "function trigger(){"
+                     "  tries++;"
+                     "  var inputs=Array.prototype.slice.call(document.querySelectorAll('input'));"
+                     "  var target=null;"
+                     "  for(var i=0;i<inputs.length;i++){"
+                     "    var el=inputs[i];"
+                     "    var t=(el.type||'text').toLowerCase();"
+                     "    if(t!=='text'&&t!=='search') continue;"
+                     "    var r=el.getBoundingClientRect();"
+                     "    if(r.width<60||r.height<14) continue;"
+                     "    target=el;"
+                     "  }"
+                     "  if(!target){ if(tries<12) setTimeout(trigger,200); return; }"
+                     "  if(window.__lantuDetailAutoKw===kw && target.value.trim()===kw) return;"
+                     "  window.__lantuDetailAutoKw=kw;"
+                     "  var setter=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value');"
+                     "  if(setter&&setter.set) setter.set.call(target,kw); else target.value=kw;"
+                     "  target.dispatchEvent(new Event('input',{bubbles:true}));"
+                     "  target.dispatchEvent(new Event('change',{bubbles:true}));"
+                     "  setTimeout(function(){"
+                     "    var scope=target.closest('form')||target.parentElement;"
+                     "    var btn=null;"
+                     "    while(scope&&!btn){"
+                     "      var btns=scope.querySelectorAll('button');"
+                     "      for(var j=0;j<btns.length;j++){"
+                     "        var txt=(btns[j].innerText||btns[j].textContent||'').trim();"
+                     "        if(txt.indexOf('\\u641C\\u7D22')>=0||btns[j].type==='submit'){ btn=btns[j]; break; }"
+                     "      }"
+                     "      scope=scope.parentElement;"
+                     "    }"
+                     "    if(btn){ btn.click(); }"
+                     "    else{"
+                     "      target.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true}));"
+                     "      target.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true}));"
+                     "    }"
+                     "  },80);"
+                     "}"
+                     "trigger();"
+                     "})();" ),
+                escapedKw );
+
+        m_webView->RunScript( js );
+    }
+
+    void onNewWindow( wxWebViewEvent& aEvent )
+    {
+        wxLaunchDefaultBrowser( aEvent.GetURL() );
+        aEvent.Veto();
+    }
+
+    void onWebLoaded( wxWebViewEvent& aEvent )
+    {
+        wxString url = aEvent.GetURL();
+
+        if( !url.IsEmpty() && url != wxS( "about:blank" ) )
+        {
+            m_pageLoaded     = true;
+            m_pageLoadFailed = false;
+
+            if( !m_pendingQuery.IsEmpty() )
+            {
+                wxString kw = m_pendingQuery;
+                CallAfter( [this, kw]() {
+                    runAutoSearchScript( kw );
+                } );
+            }
+        }
+
+        aEvent.Skip();
+    }
+
+    void onWebError( wxWebViewEvent& aEvent )
+    {
+        m_pageLoadFailed = true;
+        aEvent.Skip();
+    }
+
+    void onCloseWindow( wxCloseEvent& )
+    {
+        Hide();
+    }
+
+    void onShow( wxShowEvent& aEvent )
+    {
+        if( aEvent.IsShown() && m_webView )
+        {
+            CallAfter( [this]() {
+                if( IsShown() && m_webView )
+                {
+                    Layout();
+                    SendSizeEvent();
+                    m_webView->Refresh();
+                    m_webView->SetFocus();
+                }
+            } );
+        }
+
+        aEvent.Skip();
+    }
+
+    void onCharHook( wxKeyEvent& aEvent )
+    {
+        if( aEvent.GetKeyCode() == WXK_ESCAPE )
+        {
+            Hide();
+            return;
+        }
+
+        aEvent.Skip();
+    }
+
+    wxWindow*     m_ownerKey;
+    wxWebView*    m_webView;
+    wxStaticText* m_headerLabel;
+    wxButton*     m_btnCurrentPart;
+    wxButton*     m_btnSameFootprint;
+    wxButton*     m_btnDatasheet;
+    wxButton*     m_btnCopyCode;
+    wxButton*     m_btnOpenBrowser;
+
+    wxString      m_partQuery;
+    wxString      m_partCode;
+    wxString      m_partModel;
+    wxString      m_partFootprint;
+    wxString      m_datasheetUrl;
+    wxString      m_pendingQuery;
+    wxString      m_lastExecutedQuery;
+    wxString      m_currentUrl;
+    bool          m_pageLoaded;
+    bool          m_pageLoadFailed;
+};
+#endif // wxUSE_WEBVIEW
+
+
+static void triggerPartDetailAction( EDA_MSG_PANEL* aPanel, MSG_PANEL_UX_STATE& aState )
+{
+    if( aState.partQuery.IsEmpty() )
+        return;
+
+#if wxUSE_WEBVIEW
+    DIALOG_LANTU_PART_DETAIL::ShowForPart( aPanel, aState );
+#else
+    wxLaunchDefaultBrowser( buildLantuSearchUrl( aState.partQuery ) );
+    restoreCanvasFocus( aPanel );
+#endif
+}
+
+
+static void triggerDatasheetAction( EDA_MSG_PANEL* aPanel, MSG_PANEL_UX_STATE& aState )
+{
+    if( aState.datasheetUrl.IsEmpty() )
+        return;
+
+    wxLaunchDefaultBrowser( aState.datasheetUrl );
+    // ✓ 已打开数据手册
+    showToast( aPanel, aState, wxString( L"\u2713 \u5DF2\u6253\u5F00\u6570\u636E\u624B\u518C" ) );
+    restoreCanvasFocus( aPanel );
 }
 
 
@@ -468,16 +1252,19 @@ EDA_MSG_PANEL::EDA_MSG_PANEL( wxWindow* aParent, int aId, const wxPoint& aPositi
                   }
               }
 
-              int navHit  = hitTestNavButton( this, st, pt );
-              int itemHit = ( navHit == 0 ) ? hitTestItem( this, st, pt ) : -1;
+              int actionHit = hitTestActionButton( this, st, pt );
+              int navHit    = ( actionHit == ACTION_BTN_NONE ) ? hitTestNavButton( this, st, pt ) : 0;
+              int itemHit   = ( actionHit == ACTION_BTN_NONE && navHit == 0 ) ? hitTestItem( this, st, pt ) : -1;
 
-              if( navHit != st.hoverNavBtn || itemHit != st.hoverIndex )
+              if( actionHit != st.hoverActionBtn || navHit != st.hoverNavBtn || itemHit != st.hoverIndex )
               {
-                  st.hoverNavBtn = navHit;
-                  st.hoverIndex  = itemHit;
+                  st.hoverActionBtn = actionHit;
+                  st.hoverNavBtn    = navHit;
+                  st.hoverIndex     = itemHit;
 
-                  SetCursor( ( navHit != 0 || itemHit >= 0 ) ? wxCursor( wxCURSOR_HAND ) : wxNullCursor );
-                  updateHoverTooltip( this, st, itemHit );
+                  bool clickable = ( actionHit != ACTION_BTN_NONE || navHit != 0 || itemHit >= 0 );
+                  SetCursor( clickable ? wxCursor( wxCURSOR_HAND ) : wxNullCursor );
+                  updateHoverTooltip( this, st, itemHit, actionHit );
                   Refresh();
               }
           } );
@@ -486,13 +1273,16 @@ EDA_MSG_PANEL::EDA_MSG_PANEL( wxWindow* aParent, int aId, const wxPoint& aPositi
           [this]( wxMouseEvent& )
           {
               MSG_PANEL_UX_STATE& st = getUxState( this );
-              st.isDragging = false;
+              st.isDragging       = false;
+              st.pressedActionBtn = ACTION_BTN_NONE;
 
-              if( st.hoverIndex != -1 || st.hoverNavBtn != 0 )
+              if( st.hoverIndex != -1 || st.hoverNavBtn != 0 || st.hoverActionBtn != ACTION_BTN_NONE )
               {
-                  st.hoverIndex  = -1;
-                  st.hoverNavBtn = 0;
+                  st.hoverIndex     = -1;
+                  st.hoverNavBtn    = 0;
+                  st.hoverActionBtn = ACTION_BTN_NONE;
                   SetCursor( wxNullCursor );
+                  UnsetToolTip();
                   Refresh();
               }
           } );
@@ -502,6 +1292,15 @@ EDA_MSG_PANEL::EDA_MSG_PANEL( wxWindow* aParent, int aId, const wxPoint& aPositi
           {
               MSG_PANEL_UX_STATE& st = getUxState( this );
               wxPoint             pt = aEvent.GetPosition();
+
+              int actionHit = hitTestActionButton( this, st, pt );
+              if( actionHit != ACTION_BTN_NONE )
+              {
+                  st.pressedActionBtn = actionHit;
+                  st.isDragging       = false;
+                  Refresh();
+                  return;
+              }
 
               int navHit = hitTestNavButton( this, st, pt );
               if( navHit != 0 )
@@ -522,16 +1321,38 @@ EDA_MSG_PANEL::EDA_MSG_PANEL( wxWindow* aParent, int aId, const wxPoint& aPositi
           } );
 
     Bind( wxEVT_LEFT_UP,
-          [this]( wxMouseEvent& )
+          [this]( wxMouseEvent& aEvent )
           {
-              getUxState( this ).isDragging = false;
+              MSG_PANEL_UX_STATE& st = getUxState( this );
+              st.isDragging = false;
+
+              if( st.pressedActionBtn != ACTION_BTN_NONE )
+              {
+                  int pressed   = st.pressedActionBtn;
+                  int actionHit = hitTestActionButton( this, st, aEvent.GetPosition() );
+                  st.pressedActionBtn = ACTION_BTN_NONE;
+                  Refresh();
+
+                  if( actionHit == pressed )
+                  {
+                      if( pressed == ACTION_BTN_DETAIL )
+                          triggerPartDetailAction( this, st );
+                      else if( pressed == ACTION_BTN_DATASHEET )
+                          triggerDatasheetAction( this, st );
+                  }
+              }
           } );
 
     Bind( wxEVT_LEFT_DCLICK,
           [this]( wxMouseEvent& aEvent )
           {
-              MSG_PANEL_UX_STATE& st  = getUxState( this );
-              int                 idx = hitTestItem( this, st, aEvent.GetPosition() );
+              MSG_PANEL_UX_STATE& st = getUxState( this );
+              wxPoint             pt = aEvent.GetPosition();
+
+              if( hitTestActionButton( this, st, pt ) != ACTION_BTN_NONE )
+                  return;
+
+              int idx = hitTestItem( this, st, pt );
 
               if( idx >= 0 )
               {
@@ -557,12 +1378,31 @@ EDA_MSG_PANEL::EDA_MSG_PANEL( wxWindow* aParent, int aId, const wxPoint& aPositi
               Refresh();
 
               wxMenu menu;
+              constexpr int ID_OPEN_PART_DETAIL   = 10000;
+              constexpr int ID_OPEN_DATASHEET     = 10006;
               constexpr int ID_COPY_PRIMARY_VAL   = 10001;
               constexpr int ID_COPY_PRIMARY_PAIR  = 10002;
               constexpr int ID_COPY_SECONDARY_VAL = 10003;
               constexpr int ID_COPY_ALL_ITEMS     = 10004;
               constexpr int ID_OPEN_SELECT_DLG    = 10005;
               constexpr int ID_COPY_TOKEN_BASE    = 10100;
+
+              if( !st.partQuery.IsEmpty() )
+              {
+                  // 查看云端器件详情 (xxx)...
+                  menu.Append( ID_OPEN_PART_DETAIL,
+                               wxString( L"\u67E5\u770B\u4E91\u7AEF\u5668\u4EF6\u8BE6\u60C5 (" )
+                                       + truncateForMenuLabel( st.partQuery, 24 ) + wxS( ")..." ) );
+              }
+
+              if( !st.datasheetUrl.IsEmpty() )
+              {
+                  // 打开数据手册 (PDF)
+                  menu.Append( ID_OPEN_DATASHEET, wxString( L"\u6253\u5F00\u6570\u636E\u624B\u518C (PDF)" ) );
+              }
+
+              if( menu.GetMenuItemCount() > 0 )
+                  menu.AppendSeparator();
 
               wxString title1, val1, title2, val2;
               if( st.selectedIndex >= 0 && static_cast<size_t>( st.selectedIndex ) < st.geoms.size() )
@@ -631,7 +1471,18 @@ EDA_MSG_PANEL::EDA_MSG_PANEL( wxWindow* aParent, int aId, const wxPoint& aPositi
               menu.Bind( wxEVT_MENU, [&]( wxCommandEvent& aMenuEvt ) {
                   int id = aMenuEvt.GetId();
 
-                  if( id == ID_COPY_PRIMARY_VAL )
+                  if( id == ID_OPEN_PART_DETAIL )
+                  {
+                      CallAfter( [this]() {
+                          MSG_PANEL_UX_STATE& laterSt = getUxState( this );
+                          triggerPartDetailAction( this, laterSt );
+                      } );
+                  }
+                  else if( id == ID_OPEN_DATASHEET )
+                  {
+                      triggerDatasheetAction( this, st );
+                  }
+                  else if( id == ID_COPY_PRIMARY_VAL )
                   {
                       copyStringToClipboard( val1 );
                       showCopyToast( this, st, val1 );
@@ -802,6 +1653,7 @@ void EDA_MSG_PANEL::rebuildItems()
     for( MSG_PANEL_ITEM& item : m_Items )
         updateItemPos( item );
 
+    refreshPartQuickInfo( state );
     clampScrollX( this, state );
 }
 
@@ -847,93 +1699,199 @@ void EDA_MSG_PANEL::OnPaint( wxPaintEvent& )
             : wxSystemSettings::GetColour( wxSYS_COLOUR_WINDOWTEXT );
     wxColour sepColor   = isDark ? wxColour( 64, 68, 76 ) : wxColour( 220, 225, 232 );
 
+    wxRect detailRect, datasheetRect;
+    int    actionAreaW = 0;
+    computeActionButtonRects( this, state, detailRect, datasheetRect, actionAreaW );
+    const int contentRightX = std::max( 0, clientSz.x - actionAreaW );
+
     const int padHalf = FromDIP( 6 );
 
-    for( size_t i = 0; i < state.geoms.size(); ++i )
+    // 1. 仅在 [0, contentRightX] 区域内绘制可滚动属性与左右翻页箭头，杜绝遮挡右侧快捷按钮
+    if( contentRightX > 0 && clientSz.y > 1 )
     {
-        const MSG_ITEM_GEOM& item = state.geoms[i];
-        int drawX = item.x - state.scrollX;
+        dc.SetClippingRegion( 0, 1, contentRightX, clientSz.y - 1 );
 
-        if( drawX + item.width < 0 || drawX > clientSz.x )
-            continue;
-
-        wxRect cellRect( drawX - padHalf, FromDIP( 2 ), item.width, clientSz.y - FromDIP( 4 ) );
-
-        bool isSel   = ( static_cast<int>( i ) == state.selectedIndex );
-        bool isHover = ( static_cast<int>( i ) == state.hoverIndex );
-
-        if( isSel )
+        for( size_t i = 0; i < state.geoms.size(); ++i )
         {
-            dc.SetBrush( wxBrush( isDark ? wxColour( 38, 76, 132 ) : wxColour( 212, 230, 252 ) ) );
-            dc.SetPen( wxPen( isDark ? wxColour( 78, 144, 242 ) : wxColour( 48, 118, 226 ), 1 ) );
-            dc.DrawRoundedRectangle( cellRect, 4 );
+            const MSG_ITEM_GEOM& item = state.geoms[i];
+            int drawX = item.x - state.scrollX;
+
+            if( drawX + item.width < 0 || drawX > contentRightX )
+                continue;
+
+            wxRect cellRect( drawX - padHalf, FromDIP( 2 ), item.width, clientSz.y - FromDIP( 4 ) );
+
+            bool isSel   = ( static_cast<int>( i ) == state.selectedIndex );
+            bool isHover = ( static_cast<int>( i ) == state.hoverIndex );
+
+            if( isSel )
+            {
+                dc.SetBrush( wxBrush( isDark ? wxColour( 38, 76, 132 ) : wxColour( 212, 230, 252 ) ) );
+                dc.SetPen( wxPen( isDark ? wxColour( 78, 144, 242 ) : wxColour( 48, 118, 226 ), 1 ) );
+                dc.DrawRoundedRectangle( cellRect, 4 );
+            }
+            else if( isHover )
+            {
+                dc.SetBrush( wxBrush( isDark ? wxColour( 48, 62, 84 ) : wxColour( 228, 238, 252 ) ) );
+                dc.SetPen( wxPen( isDark ? wxColour( 76, 108, 156 ) : wxColour( 178, 206, 244 ), 1 ) );
+                dc.DrawRoundedRectangle( cellRect, 4 );
+            }
+            else if( i > 0 )
+            {
+                dc.SetPen( wxPen( sepColor, 1 ) );
+                dc.DrawLine( cellRect.x, FromDIP( 5 ), cellRect.x, clientSz.y - FromDIP( 5 ) );
+            }
+
+            bool isPureHeaderValue = !item.upperText.IsEmpty() && !item.lowerText.IsEmpty()
+                    && !item.upperText.Contains( wxS( ": " ) );
+
+            if( !item.upperText.IsEmpty() )
+            {
+                dc.SetTextForeground( isPureHeaderValue ? labelColor : valueColor );
+                dc.DrawText( item.upperText, drawX, item.upperY );
+            }
+
+            if( !item.lowerText.IsEmpty() )
+            {
+                dc.SetTextForeground( valueColor );
+                dc.DrawText( item.lowerText, drawX, item.lowerY );
+            }
         }
-        else if( isHover )
+
+        int maxScroll = getMaxScrollX( this, state );
+        int navW      = FromDIP( 22 );
+
+        auto drawNavArrow = [&]( const wxRect& aRect, const wxString& aArrow, bool aHovered )
         {
-            dc.SetBrush( wxBrush( isDark ? wxColour( 48, 62, 84 ) : wxColour( 228, 238, 252 ) ) );
-            dc.SetPen( wxPen( isDark ? wxColour( 76, 108, 156 ) : wxColour( 178, 206, 244 ), 1 ) );
-            dc.DrawRoundedRectangle( cellRect, 4 );
-        }
-        else if( i > 0 )
+            dc.SetBrush( wxBrush( aHovered
+                                          ? ( isDark ? wxColour( 58, 92, 148 ) : wxColour( 208, 226, 250 ) )
+                                          : ( isDark ? wxColour( 42, 46, 54 ) : wxColour( 236, 240, 246 ) ) ) );
+            dc.SetPen( wxPen( isDark ? wxColour( 82, 92, 108 ) : wxColour( 192, 202, 216 ), 1 ) );
+            dc.DrawRectangle( aRect );
+
+            dc.SetTextForeground( isDark ? wxColour( 220, 230, 245 ) : wxColour( 28, 88, 185 ) );
+            wxSize tsz = dc.GetTextExtent( aArrow );
+            dc.DrawText( aArrow,
+                         aRect.x + ( aRect.width - tsz.x ) / 2,
+                         aRect.y + ( aRect.height - tsz.y ) / 2 );
+        };
+
+        if( state.scrollX > 0 )
         {
-            dc.SetPen( wxPen( sepColor, 1 ) );
-            dc.DrawLine( cellRect.x, FromDIP( 5 ), cellRect.x, clientSz.y - FromDIP( 5 ) );
+            wxRect leftBtn( 0, 1, navW, clientSz.y - 1 );
+            drawNavArrow( leftBtn, wxString( L"\u25C0" ), state.hoverNavBtn == -1 );
         }
 
-        bool isPureHeaderValue = !item.upperText.IsEmpty() && !item.lowerText.IsEmpty()
-                && !item.upperText.Contains( wxS( ": " ) );
-
-        if( !item.upperText.IsEmpty() )
+        if( maxScroll > 0 && state.scrollX < maxScroll )
         {
-            dc.SetTextForeground( isPureHeaderValue ? labelColor : valueColor );
-            dc.DrawText( item.upperText, drawX, item.upperY );
+            wxRect rightBtn( std::max( 0, contentRightX - navW ), 1, navW, clientSz.y - 1 );
+            drawNavArrow( rightBtn, wxString( L"\u25B6" ), state.hoverNavBtn == 1 );
         }
 
-        if( !item.lowerText.IsEmpty() )
+        dc.DestroyClippingRegion();
+    }
+
+    // 2. 绘制右侧固定「器件详情」「数据手册」快捷按钮区
+    if( actionAreaW > 0 )
+    {
+        // 用面板底色铺平按钮区并画左侧细分隔线
+        dc.SetBrush( wxBrush( bgColor ) );
+        dc.SetPen( *wxTRANSPARENT_PEN );
+        dc.DrawRectangle( contentRightX, 1, actionAreaW, std::max( 0, clientSz.y - 1 ) );
+
+        dc.SetPen( wxPen( sepColor, 1 ) );
+        dc.DrawLine( contentRightX, FromDIP( 4 ), contentRightX, clientSz.y - FromDIP( 4 ) );
+
+        auto drawPillButton = [&]( const wxRect& aRect, const wxString& aLabel,
+                                   bool aPrimary, bool aHovered, bool aPressed )
         {
-            dc.SetTextForeground( valueColor );
-            dc.DrawText( item.lowerText, drawX, item.lowerY );
+            if( aRect.IsEmpty() )
+                return;
+
+            wxColour fillCol, borderCol, textCol;
+
+            if( aPrimary )
+            {
+                if( aPressed )
+                {
+                    fillCol   = isDark ? wxColour( 42, 92, 190 ) : wxColour( 29, 78, 216 );
+                    borderCol = fillCol;
+                    textCol   = *wxWHITE;
+                }
+                else if( aHovered )
+                {
+                    fillCol   = isDark ? wxColour( 59, 118, 232 ) : wxColour( 37, 99, 235 );
+                    borderCol = fillCol;
+                    textCol   = *wxWHITE;
+                }
+                else
+                {
+                    fillCol   = isDark ? wxColour( 46, 86, 168 ) : wxColour( 235, 243, 255 );
+                    borderCol = isDark ? wxColour( 88, 142, 240 ) : wxColour( 130, 174, 245 );
+                    textCol   = isDark ? wxColour( 230, 240, 255 ) : wxColour( 24, 86, 200 );
+                }
+            }
+            else
+            {
+                if( aPressed )
+                {
+                    fillCol   = isDark ? wxColour( 64, 72, 86 ) : wxColour( 212, 222, 238 );
+                    borderCol = isDark ? wxColour( 116, 128, 148 ) : wxColour( 148, 166, 194 );
+                    textCol   = isDark ? *wxWHITE : wxColour( 24, 42, 74 );
+                }
+                else if( aHovered )
+                {
+                    fillCol   = isDark ? wxColour( 56, 64, 78 ) : wxColour( 232, 238, 248 );
+                    borderCol = isDark ? wxColour( 104, 118, 140 ) : wxColour( 162, 180, 208 );
+                    textCol   = isDark ? wxColour( 240, 244, 250 ) : wxColour( 28, 52, 92 );
+                }
+                else
+                {
+                    fillCol   = isDark ? wxColour( 46, 50, 58 ) : wxColour( 248, 250, 252 );
+                    borderCol = isDark ? wxColour( 82, 88, 100 ) : wxColour( 194, 204, 218 );
+                    textCol   = isDark ? wxColour( 218, 226, 238 ) : wxColour( 52, 64, 84 );
+                }
+            }
+
+            dc.SetBrush( wxBrush( fillCol ) );
+            dc.SetPen( wxPen( borderCol, 1 ) );
+            dc.DrawRoundedRectangle( aRect, 4 );
+
+            dc.SetTextForeground( textCol );
+            wxSize tsz = dc.GetTextExtent( aLabel );
+            dc.DrawText( aLabel,
+                         aRect.x + ( aRect.width - tsz.x ) / 2,
+                         aRect.y + ( aRect.height - tsz.y ) / 2 );
+        };
+
+        if( !detailRect.IsEmpty() )
+        {
+            // 器件详情
+            drawPillButton( detailRect, wxString( L"\u5668\u4EF6\u8BE6\u60C5" ), true,
+                            state.hoverActionBtn == ACTION_BTN_DETAIL,
+                            state.pressedActionBtn == ACTION_BTN_DETAIL );
+        }
+
+        if( !datasheetRect.IsEmpty() )
+        {
+            // 数据手册
+            drawPillButton( datasheetRect, wxString( L"\u6570\u636E\u624B\u518C" ), false,
+                            state.hoverActionBtn == ACTION_BTN_DATASHEET,
+                            state.pressedActionBtn == ACTION_BTN_DATASHEET );
         }
     }
 
-    int maxScroll = getMaxScrollX( this, state );
-    int navW      = FromDIP( 22 );
-
-    auto drawNavArrow = [&]( const wxRect& aRect, const wxString& aArrow, bool aHovered )
-    {
-        dc.SetBrush( wxBrush( aHovered
-                                      ? ( isDark ? wxColour( 58, 92, 148 ) : wxColour( 208, 226, 250 ) )
-                                      : ( isDark ? wxColour( 42, 46, 54 ) : wxColour( 236, 240, 246 ) ) ) );
-        dc.SetPen( wxPen( isDark ? wxColour( 82, 92, 108 ) : wxColour( 192, 202, 216 ), 1 ) );
-        dc.DrawRectangle( aRect );
-
-        dc.SetTextForeground( isDark ? wxColour( 220, 230, 245 ) : wxColour( 28, 88, 185 ) );
-        wxSize tsz = dc.GetTextExtent( aArrow );
-        dc.DrawText( aArrow,
-                     aRect.x + ( aRect.width - tsz.x ) / 2,
-                     aRect.y + ( aRect.height - tsz.y ) / 2 );
-    };
-
-    if( state.scrollX > 0 )
-    {
-        wxRect leftBtn( 0, 1, navW, clientSz.y - 1 );
-        drawNavArrow( leftBtn, wxString( L"\u25C0" ), state.hoverNavBtn == -1 );
-    }
-
-    if( maxScroll > 0 && state.scrollX < maxScroll )
-    {
-        wxRect rightBtn( clientSz.x - navW, 1, navW, clientSz.y - 1 );
-        drawNavArrow( rightBtn, wxString( L"\u25B6" ), state.hoverNavBtn == 1 );
-    }
-
+    // 3. 绘制轻提示胶囊（自动避让右侧按钮区与翻页箭头）
     if( !state.toastText.IsEmpty() )
     {
-        wxSize tsz = dc.GetTextExtent( state.toastText );
-        int    tw  = tsz.x + FromDIP( 20 );
-        int    th  = std::min( clientSz.y - FromDIP( 4 ), tsz.y + FromDIP( 8 ) );
-        int    tx  = std::max( FromDIP( 8 ),
-                               clientSz.x - tw - ( maxScroll > 0 ? navW + FromDIP( 8 ) : FromDIP( 12 ) ) );
-        int    ty  = ( clientSz.y - th ) / 2;
+        int    maxScroll = getMaxScrollX( this, state );
+        int    navW      = FromDIP( 22 );
+        wxSize tsz       = dc.GetTextExtent( state.toastText );
+        int    tw        = tsz.x + FromDIP( 20 );
+        int    th        = std::min( clientSz.y - FromDIP( 4 ), tsz.y + FromDIP( 8 ) );
+        int    tx        = std::max( FromDIP( 8 ),
+                                     contentRightX - tw - ( maxScroll > 0 ? navW + FromDIP( 8 ) : FromDIP( 12 ) ) );
+        int    ty        = ( clientSz.y - th ) / 2;
 
         dc.SetBrush( wxBrush( wxColour( 24, 96, 208 ) ) );
         dc.SetPen( *wxTRANSPARENT_PEN );
@@ -998,6 +1956,10 @@ void EDA_MSG_PANEL::AppendMessage( const wxString& aUpperText, const wxString& a
     updateItemPos( item );
     m_Items.push_back( item );
 
+    MSG_PANEL_UX_STATE& state = getUxState( this );
+    refreshPartQuickInfo( state );
+    clampScrollX( this, state );
+
     Refresh();
 }
 
@@ -1031,12 +1993,19 @@ void EDA_MSG_PANEL::EraseMsgBox()
 
     MSG_PANEL_UX_STATE& state = getUxState( this );
     state.geoms.clear();
-    state.totalWidth    = 0;
-    state.scrollX       = 0;
-    state.hoverIndex    = -1;
-    state.selectedIndex = -1;
-    state.hoverNavBtn   = 0;
-    state.isDragging    = false;
+    state.totalWidth       = 0;
+    state.scrollX          = 0;
+    state.hoverIndex       = -1;
+    state.selectedIndex    = -1;
+    state.hoverNavBtn      = 0;
+    state.hoverActionBtn   = ACTION_BTN_NONE;
+    state.pressedActionBtn = ACTION_BTN_NONE;
+    state.isDragging       = false;
+    state.partCode.Clear();
+    state.partQuery.Clear();
+    state.partModel.Clear();
+    state.partFootprint.Clear();
+    state.datasheetUrl.Clear();
 
     UnsetToolTip();
     Refresh();
