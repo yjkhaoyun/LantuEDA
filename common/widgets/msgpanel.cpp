@@ -37,7 +37,9 @@
 #include <wx/dcclient.h>
 #include <wx/dcscreen.h>
 #include <wx/dialog.h>
+#include <wx/event.h>
 #include <wx/menu.h>
+#include <wx/msgdlg.h>
 #include <wx/panel.h>
 #include <wx/settings.h>
 #include <wx/sizer.h>
@@ -63,6 +65,26 @@ namespace
 constexpr int ACTION_BTN_NONE      = 0;
 constexpr int ACTION_BTN_DETAIL    = 1;
 constexpr int ACTION_BTN_DATASHEET = 2;
+
+// Cross-module event ID for forwarding "place_symbol" from DIALOG_LANTU_PART_DETAIL (common)
+// to SCH_DRAWING_TOOLS (eeschema) without modifying msgpanel.h or adding DLL symbol exports.
+constexpr int kLantuDetailPlaceEventId = 29873;
+
+
+static EDA_BASE_FRAME* findOwnerEdaFrame( wxWindow* aWindow )
+{
+    wxWindow* cur = aWindow;
+
+    while( cur )
+    {
+        if( auto* edaFrame = dynamic_cast<EDA_BASE_FRAME*>( cur ) )
+            return edaFrame;
+
+        cur = cur->GetParent();
+    }
+
+    return nullptr;
+}
 
 struct MSG_ITEM_GEOM
 {
@@ -744,16 +766,20 @@ static void restoreCanvasFocus( EDA_MSG_PANEL* aPanel )
 class DIALOG_LANTU_PART_DETAIL : public wxDialog
 {
 public:
-    static DIALOG_LANTU_PART_DETAIL* GetOrCreate( wxWindow* aParent )
+    static DIALOG_LANTU_PART_DETAIL* GetOrCreate( wxWindow* aDialogParent, EDA_BASE_FRAME* aOwnerFrame )
     {
-        auto& cache = getCache();
-        auto  it    = cache.find( aParent );
+        wxWindow* cacheKey = aOwnerFrame ? static_cast<wxWindow*>( aOwnerFrame ) : aDialogParent;
+        auto&     cache    = getCache();
+        auto      it       = cache.find( cacheKey );
 
         if( it != cache.end() && it->second )
+        {
+            it->second->SetOwnerFrame( aOwnerFrame );
             return it->second;
+        }
 
-        auto* dlg = new DIALOG_LANTU_PART_DETAIL( aParent );
-        cache[aParent] = dlg;
+        auto* dlg = new DIALOG_LANTU_PART_DETAIL( aDialogParent, aOwnerFrame, cacheKey );
+        cache[cacheKey] = dlg;
         return dlg;
     }
 
@@ -762,20 +788,22 @@ public:
         if( aState.partQuery.IsEmpty() )
             return;
 
-        wxWindow* topParent = wxGetTopLevelParent( aMsgPanel );
-        wxWindow* owner     = topParent ? topParent : static_cast<wxWindow*>( aMsgPanel );
+        EDA_BASE_FRAME* ownerFrame = findOwnerEdaFrame( aMsgPanel );
+        wxWindow*       topParent  = wxGetTopLevelParent( aMsgPanel );
+        wxWindow*       dlgParent  = topParent ? topParent : static_cast<wxWindow*>( aMsgPanel );
 
-        DIALOG_LANTU_PART_DETAIL* dlg = GetOrCreate( owner );
+        DIALOG_LANTU_PART_DETAIL* dlg = GetOrCreate( dlgParent, ownerFrame );
         dlg->OpenPart( aState.partQuery, aState.partCode, aState.partModel,
                        aState.partFootprint, aState.datasheetUrl );
     }
 
-    explicit DIALOG_LANTU_PART_DETAIL( wxWindow* aParent ) :
+    explicit DIALOG_LANTU_PART_DETAIL( wxWindow* aParent, EDA_BASE_FRAME* aOwnerFrame, wxWindow* aCacheKey ) :
             // 蓝兔智营 - 元器件详情
             wxDialog( aParent, wxID_ANY, wxString( L"\u84DD\u5154\u667A\u8425 - \u5143\u5668\u4EF6\u8BE6\u60C5" ),
                       wxDefaultPosition, wxSize( 1200, 800 ),
                       wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER | wxMAXIMIZE_BOX ),
-            m_ownerKey( aParent ),
+            m_ownerKey( aCacheKey ),
+            m_ownerFrame( aOwnerFrame ),
             m_webView( nullptr ),
             m_headerLabel( nullptr ),
             m_btnCurrentPart( nullptr ),
@@ -826,6 +854,9 @@ public:
             rootSizer->Add( m_webView, 1, wxEXPAND, 0 );
             m_webView->EnableAccessToDevTools( true );
 
+            m_webView->AddScriptMessageHandler( wxS( "LantuEdaBridge" ) );
+            Bind( wxEVT_WEBVIEW_SCRIPT_MESSAGE_RECEIVED, &DIALOG_LANTU_PART_DETAIL::onWebMessage, this );
+
             Bind( wxEVT_WEBVIEW_NEWWINDOW, &DIALOG_LANTU_PART_DETAIL::onNewWindow, this );
             Bind( wxEVT_WEBVIEW_LOADED, &DIALOG_LANTU_PART_DETAIL::onWebLoaded, this );
             Bind( wxEVT_WEBVIEW_ERROR, &DIALOG_LANTU_PART_DETAIL::onWebError, this );
@@ -860,12 +891,25 @@ public:
         Bind( wxEVT_SHOW, &DIALOG_LANTU_PART_DETAIL::onShow, this );
         Bind( wxEVT_CHAR_HOOK, &DIALOG_LANTU_PART_DETAIL::onCharHook, this );
 
+        if( m_ownerFrame && static_cast<wxWindow*>( m_ownerFrame ) != aParent )
+        {
+            m_ownerFrame->Bind( wxEVT_DESTROY, &DIALOG_LANTU_PART_DETAIL::onOwnerFrameDestroy, this );
+        }
+
         SetSizer( rootSizer );
         CentreOnParent();
     }
 
+    void SetOwnerFrame( EDA_BASE_FRAME* aOwnerFrame )
+    {
+        m_ownerFrame = aOwnerFrame;
+    }
+
     ~DIALOG_LANTU_PART_DETAIL() override
     {
+        if( m_ownerFrame && static_cast<wxWindow*>( m_ownerFrame ) != GetParent() )
+            m_ownerFrame->Unbind( wxEVT_DESTROY, &DIALOG_LANTU_PART_DETAIL::onOwnerFrameDestroy, this );
+
         auto& cache = getCache();
         auto  it    = cache.find( m_ownerKey );
 
@@ -1009,6 +1053,61 @@ private:
         m_webView->RunScript( js );
     }
 
+    void onOwnerFrameDestroy( wxWindowDestroyEvent& aEvent )
+    {
+        if( m_ownerFrame && aEvent.GetWindow() == static_cast<wxWindow*>( m_ownerFrame ) )
+        {
+            auto& cache = getCache();
+            auto  it    = cache.find( m_ownerKey );
+            if( it != cache.end() && it->second == this )
+                cache.erase( it );
+
+            m_ownerFrame = nullptr;
+            Hide();
+            Destroy();
+        }
+
+        aEvent.Skip();
+    }
+
+    void onWebMessage( wxWebViewEvent& aEvent )
+    {
+        if( aEvent.GetMessageHandler() != wxS( "LantuEdaBridge" ) && !aEvent.GetMessageHandler().IsEmpty() )
+            return;
+
+        wxString msg = aEvent.GetString();
+
+        if( !msg.Contains( wxS( "place_symbol" ) ) )
+            return;
+
+        bool handled = false;
+
+        if( m_ownerFrame )
+        {
+            wxThreadEvent placeEvt( wxEVT_THREAD, kLantuDetailPlaceEventId );
+            placeEvt.SetString( msg );
+            handled = m_ownerFrame->GetEventHandler()->ProcessEvent( placeEvt );
+        }
+
+        if( handled )
+        {
+            Hide();
+
+            if( m_ownerFrame )
+            {
+                if( wxWindow* canvas = m_ownerFrame->GetToolCanvas() )
+                    canvas->SetFocus();
+            }
+        }
+        else
+        {
+            // 当前不在原理图编辑界面，请切换到原理图后再放置元器件。 / 提示
+            wxMessageBox(
+                    wxString( L"\u5F53\u524D\u4E0D\u5728\u539F\u7406\u56FE\u7F16\u8F91\u754C\u9762\uFF0C\u8BF7\u5207\u6362\u5230\u539F\u7406\u56FE\u540E\u518D\u653E\u7F6E\u5143\u5668\u4EF6\u3002" ),
+                    wxString( L"\u63D0\u793A" ), wxOK | wxICON_INFORMATION, this );
+        }
+    }
+
     void onNewWindow( wxWebViewEvent& aEvent )
     {
         wxLaunchDefaultBrowser( aEvent.GetURL() );
@@ -1076,8 +1175,9 @@ private:
         aEvent.Skip();
     }
 
-    wxWindow*     m_ownerKey;
-    wxWebView*    m_webView;
+    wxWindow*       m_ownerKey;
+    EDA_BASE_FRAME* m_ownerFrame;
+    wxWebView*      m_webView;
     wxStaticText* m_headerLabel;
     wxButton*     m_btnCurrentPart;
     wxButton*     m_btnSameFootprint;

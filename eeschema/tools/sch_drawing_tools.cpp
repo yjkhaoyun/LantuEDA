@@ -83,6 +83,92 @@
 
 using SCOPED_DRAW_MODE = SCOPED_SET_RESET<SCH_DRAWING_TOOLS::MODE>;
 
+namespace
+{
+
+constexpr int kLantuDetailPlaceEventId = 29873;
+
+struct LANTU_DIRECT_PLACE_REQ
+{
+    wxString libId;
+    wxString symbolUrl;
+    wxString fpUrl;
+    wxString fpName;
+};
+
+static std::unordered_map<wxWindow*, LANTU_DIRECT_PLACE_REQ>& getPendingDirectPlaceMap()
+{
+    static auto* s_map = new std::unordered_map<wxWindow*, LANTU_DIRECT_PLACE_REQ>();
+    return *s_map;
+}
+
+static std::unordered_set<wxWindow*>& getBoundDetailPlaceFrames()
+{
+    static auto* s_set = new std::unordered_set<wxWindow*>();
+    return *s_set;
+}
+
+static bool parseLantuPlaceSymbolPayload( const wxString& aRawMsg, LANTU_DIRECT_PLACE_REQ& aOutReq )
+{
+    wxString msg = aRawMsg;
+
+    if( msg.StartsWith( wxS( "\"" ) ) && msg.EndsWith( wxS( "\"" ) ) )
+    {
+        msg = msg.Mid( 1, msg.Length() - 2 );
+        msg.Replace( wxS( "\\\"" ), wxS( "\"" ) );
+    }
+
+    try
+    {
+        auto j = nlohmann::json::parse( msg.ToStdString() );
+
+        if( j.is_string() )
+            j = nlohmann::json::parse( j.get<std::string>() );
+
+        if( j.contains( "type" ) && j["type"] == "LantuEdaBridge" && j.contains( "body" ) )
+            j = nlohmann::json::parse( j["body"].get<std::string>() );
+
+        if( !j.contains( "action" ) || j["action"] != "place_symbol" )
+            return false;
+
+        if( j.contains( "lib_id" ) && j["lib_id"].is_string() )
+            aOutReq.libId = wxString::FromUTF8( j["lib_id"].get<std::string>() );
+        if( j.contains( "sym_url" ) && j["sym_url"].is_string() )
+            aOutReq.symbolUrl = wxString::FromUTF8( j["sym_url"].get<std::string>() );
+        if( j.contains( "fp_url" ) && j["fp_url"].is_string() )
+            aOutReq.fpUrl = wxString::FromUTF8( j["fp_url"].get<std::string>() );
+        if( j.contains( "fp_name" ) && j["fp_name"].is_string() )
+            aOutReq.fpName = wxString::FromUTF8( j["fp_name"].get<std::string>() );
+
+        return !aOutReq.libId.IsEmpty() && !aOutReq.symbolUrl.IsEmpty();
+    }
+    catch( ... )
+    {
+        return false;
+    }
+}
+
+static bool hasPendingDirectPlace( wxWindow* aFrame )
+{
+    auto& m = getPendingDirectPlaceMap();
+    return aFrame && m.find( aFrame ) != m.end();
+}
+
+static bool takePendingDirectPlace( wxWindow* aFrame, LANTU_DIRECT_PLACE_REQ& aOutReq )
+{
+    auto& m  = getPendingDirectPlaceMap();
+    auto  it = m.find( aFrame );
+
+    if( it == m.end() )
+        return false;
+
+    aOutReq = std::move( it->second );
+    m.erase( it );
+    return true;
+}
+
+} // namespace
+
 SCH_DRAWING_TOOLS::SCH_DRAWING_TOOLS() :
         SCH_TOOL_BASE<SCH_EDIT_FRAME>( "eeschema.InteractiveDrawing" ),
         m_lastSheetPinType( LABEL_FLAG_SHAPE::L_INPUT ),
@@ -131,6 +217,54 @@ bool SCH_DRAWING_TOOLS::Init()
     ctxMenu.AddItem( SCH_ACTIONS::closeOutline,    inDrawingRuleArea,       200 );
     ctxMenu.AddItem( ACTIONS::deleteLastPoint,     canUndoPoint,            200 );
     // clang-format on
+
+    // 🌟 蓝兔智营：接收来自底部信息栏「器件详情」弹窗的放至原理图请求
+    if( SCH_EDIT_FRAME* schFrame = m_frame ? m_frame : getEditFrame<SCH_EDIT_FRAME>() )
+    {
+        auto& boundFrames = getBoundDetailPlaceFrames();
+
+        if( boundFrames.insert( schFrame ).second )
+        {
+            schFrame->Bind( wxEVT_THREAD,
+                            [this, schFrame]( wxThreadEvent& aEvt )
+                            {
+                                LANTU_DIRECT_PLACE_REQ req;
+
+                                if( !parseLantuPlaceSymbolPayload( aEvt.GetString(), req ) )
+                                {
+                                    aEvt.Skip();
+                                    return;
+                                }
+
+                                getPendingDirectPlaceMap()[schFrame] = std::move( req );
+
+                                schFrame->CallAfter( [this, schFrame]()
+                                {
+                                    if( m_toolMgr )
+                                    {
+                                        m_toolMgr->RunAction( ACTIONS::cancelInteractive );
+                                        m_toolMgr->PostAction( SCH_ACTIONS::placeSymbol );
+                                    }
+
+                                    if( wxWindow* canvas = schFrame->GetToolCanvas() )
+                                        canvas->SetFocus();
+                                } );
+                            },
+                            kLantuDetailPlaceEventId );
+
+            schFrame->Bind( wxEVT_DESTROY,
+                            [schFrame]( wxWindowDestroyEvent& aEvt )
+                            {
+                                if( aEvt.GetWindow() == schFrame )
+                                {
+                                    getBoundDetailPlaceFrames().erase( schFrame );
+                                    getPendingDirectPlaceMap().erase( schFrame );
+                                }
+
+                                aEvt.Skip();
+                            } );
+        }
+    }
 
     return true;
 }
@@ -493,6 +627,11 @@ int SCH_DRAWING_TOOLS::PlaceSymbol( const TOOL_EVENT& aEvent )
 
         getViewControls()->WarpMouseCursor( getViewControls()->GetMousePosition( false ) );
     }
+    else if( hasPendingDirectPlace( m_frame ) )
+    {
+        m_toolMgr->PrimeTool( { 0, 0 } );
+        ignorePrimePosition = true;
+    }
     else if( aEvent.HasPosition() )
     {
         m_toolMgr->PrimeTool( aEvent.Position() );
@@ -566,22 +705,35 @@ int SCH_DRAWING_TOOLS::PlaceSymbol( const TOOL_EVENT& aEvent )
                 wxString fpUrl;
                 wxString fpName;
 
-                RunMainStack( [&]() {
-                    DIALOG_LANTU_MALL* mallDialog = DIALOG_LANTU_MALL::GetOrCreate( m_frame );
-                    if( !mallDialog )
-                        return;
+                LANTU_DIRECT_PLACE_REQ directReq;
 
-                    mallDialog->PrepareForReuse();
-                    dialogResult = mallDialog->ShowModal();
+                if( takePendingDirectPlace( m_frame, directReq ) )
+                {
+                    dialogResult  = wxID_OK;
+                    selectedLibId = directReq.libId;
+                    symbolUrl     = directReq.symbolUrl;
+                    fpUrl         = directReq.fpUrl;
+                    fpName        = directReq.fpName;
+                }
+                else
+                {
+                    RunMainStack( [&]() {
+                        DIALOG_LANTU_MALL* mallDialog = DIALOG_LANTU_MALL::GetOrCreate( m_frame );
+                        if( !mallDialog )
+                            return;
 
-                    if( dialogResult == wxID_OK )
-                    {
-                        selectedLibId = mallDialog->m_selectedLibId;
-                        symbolUrl     = mallDialog->m_symbolUrl;
-                        fpUrl         = mallDialog->m_fpUrl;
-                        fpName        = mallDialog->m_fpName;
-                    }
-                } );
+                        mallDialog->PrepareForReuse();
+                        dialogResult = mallDialog->ShowModal();
+
+                        if( dialogResult == wxID_OK )
+                        {
+                            selectedLibId = mallDialog->m_selectedLibId;
+                            symbolUrl     = mallDialog->m_symbolUrl;
+                            fpUrl         = mallDialog->m_fpUrl;
+                            fpName        = mallDialog->m_fpName;
+                        }
+                    } );
+                }
 
                 if( dialogResult != wxID_OK || selectedLibId.IsEmpty() || symbolUrl.IsEmpty() )
                 {
