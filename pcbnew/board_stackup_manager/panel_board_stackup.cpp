@@ -64,6 +64,91 @@ enum WIDGETS_IDS
     ID_ITEM_COLOR = ID_ITEM_THICKNESS_LOCKED + ID_INCREMENT,
 };
 
+namespace
+{
+
+// 🌟 蓝兔智营：物理叠层页面层名中文显示映射（与右侧外观面板、板层编辑器完全一致）
+// 仅用于 UI 显示，写入 BOARD_STACKUP 及 .kicad_pcb 时保持底层标准英文层名，确保自动布线(.dsn)与文件格式 100% 兼容
+static wxString lantuStackupDefaultCnLayerName( PCB_LAYER_ID aLayer )
+{
+    switch( aLayer )
+    {
+    case F_Cu:      return wxString::FromUTF8( "顶层" );
+    case B_Cu:      return wxString::FromUTF8( "底层" );
+    case F_SilkS:   return wxString::FromUTF8( "顶层丝印层" );
+    case B_SilkS:   return wxString::FromUTF8( "底层丝印层" );
+    case Edge_Cuts: return wxString::FromUTF8( "边框层 (板框)" );
+    case F_Mask:    return wxString::FromUTF8( "顶层阻焊层" );
+    case B_Mask:    return wxString::FromUTF8( "底层阻焊层" );
+    case F_Paste:   return wxString::FromUTF8( "顶层锡膏层" );
+    case B_Paste:   return wxString::FromUTF8( "底层锡膏层" );
+    case F_CrtYd:   return wxString::FromUTF8( "顶层占位层" );
+    case B_CrtYd:   return wxString::FromUTF8( "底层占位层" );
+    case F_Fab:     return wxString::FromUTF8( "顶层装配层" );
+    case B_Fab:     return wxString::FromUTF8( "底层装配层" );
+    case Margin:    return wxString::FromUTF8( "板边禁布区" );
+    case Dwgs_User: return wxString::FromUTF8( "文档层" );
+    case Cmts_User: return wxString::FromUTF8( "注释层" );
+    case Eco1_User: return wxString::FromUTF8( "机械层1" );
+    case Eco2_User: return wxString::FromUTF8( "机械层2" );
+    case F_Adhes:   return wxString::FromUTF8( "顶层红胶层" );
+    case B_Adhes:   return wxString::FromUTF8( "底层红胶层" );
+    default:        break;
+    }
+
+    wxString stdName = LSET::Name( aLayer );
+
+    // 内层铜皮 In1.Cu ~ In30.Cu -> 内层1 ~ 内层30
+    if( stdName.StartsWith( wxS( "In" ) ) && stdName.EndsWith( wxS( ".Cu" ) ) && stdName.Length() > 5 )
+    {
+        wxString idxStr = stdName.Mid( 2, stdName.Length() - 5 );
+        return wxString::FromUTF8( "内层" ) + idxStr;
+    }
+
+    // 用户自定义层 User.1 ~ User.45 -> 自定义层1 ~ 自定义层45
+    if( stdName.StartsWith( wxS( "User." ) ) && stdName.Length() > 5 )
+    {
+        wxString idxStr = stdName.Mid( 5 );
+        return wxString::FromUTF8( "自定义层" ) + idxStr;
+    }
+
+    return stdName;
+}
+
+
+static bool lantuStackupIsStandardLayerName( PCB_LAYER_ID aLayer, const wxString& aName )
+{
+    if( aName.IsEmpty() || aName == LSET::Name( aLayer ) )
+        return true;
+
+    switch( aLayer )
+    {
+    case F_SilkS:   return aName == wxS( "F.SilkS" ) || aName == wxS( "F.Silkscreen" );
+    case B_SilkS:   return aName == wxS( "B.SilkS" ) || aName == wxS( "B.Silkscreen" );
+    case F_CrtYd:   return aName == wxS( "F.CrtYd" ) || aName == wxS( "F.Courtyard" );
+    case B_CrtYd:   return aName == wxS( "B.CrtYd" ) || aName == wxS( "B.Courtyard" );
+    case F_Adhes:   return aName == wxS( "F.Adhes" ) || aName == wxS( "F.Adhesive" );
+    case B_Adhes:   return aName == wxS( "B.Adhes" ) || aName == wxS( "B.Adhesive" );
+    case Dwgs_User: return aName == wxS( "Dwgs.User" ) || aName == wxS( "User.Drawings" );
+    case Cmts_User: return aName == wxS( "Cmts.User" ) || aName == wxS( "User.Comments" );
+    case Eco1_User: return aName == wxS( "Eco1.User" ) || aName == wxS( "User.Eco1" );
+    case Eco2_User: return aName == wxS( "Eco2.User" ) || aName == wxS( "User.Eco2" );
+    default:        return false;
+    }
+}
+
+
+static wxString lantuStackupDisplayLayerName( PCB_LAYER_ID aLayer, const wxString& aBoardName )
+{
+    if( lantuStackupIsStandardLayerName( aLayer, aBoardName ) )
+        return lantuStackupDefaultCnLayerName( aLayer );
+
+    return aBoardName;
+}
+
+} // namespace
+
+
 // Default colors to draw icons:
 static wxColor copperColor( 220, 180, 30 );
 static wxColor dielectricColor( 75, 120, 75 );
@@ -73,7 +158,7 @@ static void drawBitmap( wxBitmap& aBitmap, wxColor aColor );
 
 wxString PANEL_SETUP_BOARD_STACKUP::m_specFreqChoices[4] = { _( "Hz" ), _( "kHz" ), _( "MHz" ), _( "GHz" ) };
 
-wxString PANEL_SETUP_BOARD_STACKUP::m_dielecticModelChoices[2] = { _( "Constant" ), _( "Djordjevic-Sarkar" ) };
+wxString PANEL_SETUP_BOARD_STACKUP::m_dielecticModelChoices[2] = { wxString::FromUTF8( "常数" ), wxString::FromUTF8( "Djordjevic-Sarkar" ) };
 
 
 PANEL_SETUP_BOARD_STACKUP::PANEL_SETUP_BOARD_STACKUP( wxWindow* aParentWindow,
@@ -131,9 +216,23 @@ PANEL_SETUP_BOARD_STACKUP::PANEL_SETUP_BOARD_STACKUP( wxWindow* aParentWindow,
     // Gives a minimal size of wxTextCtrl showing dimensions+units
     m_tcCTValue->SetMinSize( m_numericTextCtrlSize );
 
+    // 🌟 蓝兔智营：修正并汉化物理叠层表头（修复原版把 Thickness 错译为“线宽”的问题）
+    if( m_staticTextType )
+        m_staticTextType->SetLabel( wxString::FromUTF8( "层名称" ) );
+    if( m_staticTextThickness )
+        m_staticTextThickness->SetLabel( wxString::FromUTF8( "厚度" ) );
+    if( m_staticTextEpsilonR )
+        m_staticTextEpsilonR->SetLabel( wxString::FromUTF8( "介电常数" ) );
+    if( m_staticTextLossTg )
+        m_staticTextLossTg->SetLabel( wxString::FromUTF8( "损耗角正切" ) );
+    if( m_staticTextSpecFreqUnits )
+        m_staticTextSpecFreqUnits->SetLabel( wxString::FromUTF8( "频率单位" ) );
+    if( m_staticTextDielectricModel )
+        m_staticTextDielectricModel->SetLabel( wxString::FromUTF8( "介电模型" ) );
+
     // Prepare dielectric layer type: layer type keyword is "core" or "prepreg"
-    m_core_prepreg_choice.Add( _( "Core" ) );
-    m_core_prepreg_choice.Add( _( "PrePreg" ) );
+    m_core_prepreg_choice.Add( wxString::FromUTF8( "芯板" ) );
+    m_core_prepreg_choice.Add( wxString::FromUTF8( "半固化片" ) );
 
     buildLayerStackPanel( true );
     synchronizeWithBoard( true );
@@ -882,7 +981,8 @@ void PANEL_SETUP_BOARD_STACKUP::lazyBuildRowUI( BOARD_STACKUP_ROW_UI_ITEM& ui_ro
     else
     {
         item->SetLayerName( m_board->GetLayerName( item->GetBrdLayerId() ) );
-        wxStaticText* st_text =  new wxStaticText( m_scGridWin, wxID_ANY, item->GetLayerName() );
+        wxString displayName = lantuStackupDisplayLayerName( item->GetBrdLayerId(), item->GetLayerName() );
+        wxStaticText* st_text = new wxStaticText( m_scGridWin, wxID_ANY, displayName );
         m_fgGridSizer->Insert( aPos++, st_text, 0, wxLEFT|wxRIGHT|wxALIGN_CENTER_VERTICAL, 1 );
         st_text->Show( true );
         ui_row_item.m_LayerName = st_text;
@@ -1230,7 +1330,12 @@ bool PANEL_SETUP_BOARD_STACKUP::transferDataFromUIToStackup()
             item->AddDielectricPrms( item->GetSublayersCount() );
 
         if( sub_item == 0 )     // Name only main layer
-            item->SetLayerName( ui_item.m_LayerName->GetLabel() );
+        {
+            if( item->GetType() == BS_ITEM_TYPE_DIELECTRIC )
+                item->SetLayerName( ui_item.m_LayerName->GetLabel() );
+            else
+                item->SetLayerName( m_board->GetLayerName( item->GetBrdLayerId() ) );
+        }
 
         if( item->HasEpsilonRValue() )
         {
