@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -273,6 +274,82 @@ static void recenterLantuLibSymbol( LIB_SYMBOL& aSymbol )
             aSym.ClearBoundingBoxCache();
     };
     clearCache( aSymbol );
+}
+
+// 🌟 蓝兔智营：对阿里云 OSS 下载链接的路径部分做 RFC 3986 百分号编码（保留已编码的 %XX 不重复转义）
+// 解决阿里云 OSS 将路径中裸 '+' 解析为空格、'#' 被当作锚点截断以及空格/中文/特殊符号导致 curl 22 (404) 的问题
+static wxString encodeLantuOssUrlPath( const wxString& aRawUrl )
+{
+    wxString trimmed = aRawUrl;
+    trimmed.Trim( true ).Trim( false );
+    trimmed.Replace( wxS( "\"" ), wxS( "" ) );
+
+    const wxScopedCharBuffer utf8Buf = trimmed.ToUTF8();
+    if( !utf8Buf )
+        return trimmed;
+
+    const std::string raw( utf8Buf.data(), utf8Buf.length() );
+
+    const size_t queryPos  = raw.find( '?' );
+    const size_t pathEnd   = ( queryPos == std::string::npos ) ? raw.size() : queryPos;
+    const size_t schemePos = raw.find( "://" );
+    size_t       pathStart = 0;
+
+    if( schemePos != std::string::npos && schemePos + 3 < pathEnd )
+    {
+        const size_t firstSlash = raw.find( '/', schemePos + 3 );
+        if( firstSlash == std::string::npos || firstSlash >= pathEnd )
+            return trimmed;
+
+        pathStart = firstSlash;
+    }
+
+    auto isHexDigit = []( unsigned char c ) -> bool
+    {
+        return ( c >= '0' && c <= '9' ) || ( c >= 'A' && c <= 'F' ) || ( c >= 'a' && c <= 'f' );
+    };
+
+    auto isUnreservedOrSlash = []( unsigned char c ) -> bool
+    {
+        return ( c >= 'A' && c <= 'Z' ) || ( c >= 'a' && c <= 'z' ) || ( c >= '0' && c <= '9' )
+               || c == '-' || c == '_' || c == '.' || c == '~' || c == '/';
+    };
+
+    static constexpr char kHex[] = "0123456789ABCDEF";
+
+    std::string out;
+    out.reserve( raw.size() + 32 );
+    out.append( raw, 0, pathStart );
+
+    for( size_t i = pathStart; i < pathEnd; ++i )
+    {
+        const unsigned char c = static_cast<unsigned char>( raw[i] );
+
+        if( isUnreservedOrSlash( c ) )
+        {
+            out.push_back( static_cast<char>( c ) );
+        }
+        else if( c == '%' && i + 2 < pathEnd
+                 && isHexDigit( static_cast<unsigned char>( raw[i + 1] ) )
+                 && isHexDigit( static_cast<unsigned char>( raw[i + 2] ) ) )
+        {
+            out.push_back( '%' );
+            out.push_back( raw[i + 1] );
+            out.push_back( raw[i + 2] );
+            i += 2;
+        }
+        else
+        {
+            out.push_back( '%' );
+            out.push_back( kHex[( c >> 4 ) & 0x0F] );
+            out.push_back( kHex[c & 0x0F] );
+        }
+    }
+
+    if( queryPos != std::string::npos )
+        out.append( raw, queryPos, std::string::npos );
+
+    return wxString::FromUTF8( out.data(), out.size() );
 }
 
 } // namespace
@@ -853,25 +930,48 @@ int SCH_DRAWING_TOOLS::PlaceSymbol( const TOOL_EVENT& aEvent )
                 m_frame->ShowInfoBarMsg( _( "正在从云端下载模型..." ) );
 
                 wxString safeLibId = selectedLibId;
-                safeLibId.Replace(wxS("/"), wxS("_")); 
-                safeLibId.Replace(wxS("\\"), wxS("_"));
+                safeLibId.Replace( wxS( "/" ), wxS( "_" ) );
+                safeLibId.Replace( wxS( "\\" ), wxS( "_" ) );
+
+                wxString safeFileStem = safeLibId;
+                safeFileStem.Replace( wxS( ":" ), wxS( "_" ) );
+                safeFileStem.Replace( wxS( "*" ), wxS( "_" ) );
+                safeFileStem.Replace( wxS( "?" ), wxS( "_" ) );
+                safeFileStem.Replace( wxS( "\"" ), wxS( "_" ) );
+                safeFileStem.Replace( wxS( "<" ), wxS( "_" ) );
+                safeFileStem.Replace( wxS( ">" ), wxS( "_" ) );
+                safeFileStem.Replace( wxS( "|" ), wxS( "_" ) );
 
                 wxString tempDir = wxFileName::GetTempDir();
-                wxString tempFilePath = tempDir + wxFileName::GetPathSeparator() + safeLibId + wxS(".kicad_sym");
-                
-                if (wxFileExists(tempFilePath)) {
-                    wxRemoveFile(tempFilePath); 
+                wxString tempFilePath = tempDir + wxFileName::GetPathSeparator() + safeFileStem + wxS( ".kicad_sym" );
+
+                wxString rawUrl = symbolUrl;
+                rawUrl.Trim( true ).Trim( false );
+                rawUrl.Replace( wxS( "\"" ), wxS( "" ) );
+                wxString encodedUrl = encodeLantuOssUrlPath( rawUrl );
+
+                auto runCurlDownload = [&]( const wxString& aUrl ) -> long
+                {
+                    if( wxFileExists( tempFilePath ) )
+                        wxRemoveFile( tempFilePath );
+
+                    wxString cmd = wxString::Format(
+                            wxS( "curl -s -g -L -f --max-time 20 -o \"%s\" \"%s\"" ), tempFilePath, aUrl );
+                    return wxExecute( cmd, wxEXEC_SYNC | wxEXEC_HIDE_CONSOLE );
+                };
+
+                long curlRes = runCurlDownload( encodedUrl );
+
+                // 若编码后下载失败且与原链接不同，回退用原始链接重试一次，兼容所有历史或已签名链接
+                if( ( curlRes != 0 || !wxFileExists( tempFilePath ) || wxFileName::GetSize( tempFilePath ) == 0 )
+                    && encodedUrl != rawUrl )
+                {
+                    curlRes = runCurlDownload( rawUrl );
                 }
 
-                wxString safeUrl = symbolUrl;
-                safeUrl.Replace(wxS("\""), wxS("")); 
-                
-                wxString cmd = wxString::Format(wxS("curl -s -L -f --max-time 20 -o \"%s\" \"%s\""), tempFilePath, safeUrl);
-                long curlRes = wxExecute(cmd, wxEXEC_SYNC | wxEXEC_HIDE_CONSOLE);
-
-                if( curlRes != 0 || !wxFileExists(tempFilePath) || wxFileName::GetSize(tempFilePath) == 0 )
+                if( curlRes != 0 || !wxFileExists( tempFilePath ) || wxFileName::GetSize( tempFilePath ) == 0 )
                 {
-                    m_frame->ShowInfoBarError( wxString::Format( wxS("❌ 模型下载失败！错误码: %ld"), curlRes ) );
+                    m_frame->ShowInfoBarError( wxString::Format( wxS( "❌ 模型下载失败！错误码: %ld" ), curlRes ) );
                     // 🌟 下载失败也直接 break 退出工具
                     break;
                 }
