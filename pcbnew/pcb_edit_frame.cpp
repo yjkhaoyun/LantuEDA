@@ -21,12 +21,22 @@
  */
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include <wx/log.h>
+#include <wx/utils.h>
 #include <wx/filename.h>
 #include <wx/filedlg.h>
 #include <wx/hyperlink.h>
@@ -162,6 +172,724 @@
 #include <richio.h>
 
 using namespace std::placeholders;
+
+// ============================================================================
+// LantuEDA: 客户端 3D 模型视觉偏移自动校准引擎（仅改 FP_3DMODEL::m_Offset，绝不动焊盘与贴片坐标）
+// ============================================================================
+namespace
+{
+
+struct LANTU_STEP_VERTEX_CACHE
+{
+    std::uintmax_t        fileSize = 0;
+    long long             mtimeTick = 0;
+    std::vector<VECTOR3D> vertices;
+};
+
+static std::mutex                                                  s_lantuStepCacheMutex;
+static std::unordered_map<std::string, LANTU_STEP_VERTEX_CACHE>    s_lantuStepVertexCache;
+
+
+static bool lantuParseDoubleAscii( const char* aBegin, const char* aEnd, double& aOutVal )
+{
+    while( aBegin < aEnd && ( *aBegin == ' ' || *aBegin == '\t' || *aBegin == '\r' || *aBegin == '\n' ) )
+        ++aBegin;
+
+    while( aEnd > aBegin && ( aEnd[-1] == ' ' || aEnd[-1] == '\t' || aEnd[-1] == '\r' || aEnd[-1] == '\n' ) )
+        --aEnd;
+
+    if( aBegin >= aEnd )
+        return false;
+
+    std::string buf( aBegin, static_cast<size_t>( aEnd - aBegin ) );
+    char*       parseEnd = nullptr;
+    double      val      = std::strtod( buf.c_str(), &parseEnd );
+
+    if( parseEnd == buf.c_str() || !std::isfinite( val ) )
+        return false;
+
+    aOutVal = val;
+    return true;
+}
+
+
+static bool lantuLoadStepVertices( const wxString& aStepPath, std::vector<VECTOR3D>& aOutVertices )
+{
+    aOutVertices.clear();
+
+    if( aStepPath.IsEmpty() )
+        return false;
+
+    std::error_code ec;
+#ifdef _WIN32
+    std::filesystem::path fsPath( aStepPath.wc_str() );
+#else
+    std::filesystem::path fsPath( aStepPath.ToUTF8().data() );
+#endif
+
+    if( !std::filesystem::is_regular_file( fsPath, ec ) || ec )
+        return false;
+
+    const std::uintmax_t fsize = std::filesystem::file_size( fsPath, ec );
+    if( ec || fsize == 0 || fsize > 64ULL * 1024ULL * 1024ULL )
+        return false;
+
+    const auto      ftime     = std::filesystem::last_write_time( fsPath, ec );
+    const long long mtimeTick = ec ? 0LL : static_cast<long long>( ftime.time_since_epoch().count() );
+    const std::string cacheKey( aStepPath.ToUTF8().data() );
+
+    {
+        std::lock_guard<std::mutex> lock( s_lantuStepCacheMutex );
+        auto it = s_lantuStepVertexCache.find( cacheKey );
+        if( it != s_lantuStepVertexCache.end()
+            && it->second.fileSize == fsize
+            && it->second.mtimeTick == mtimeTick )
+        {
+            aOutVertices = it->second.vertices;
+            return !aOutVertices.empty();
+        }
+    }
+
+    std::ifstream ifs( fsPath, std::ios::binary );
+    if( !ifs )
+        return false;
+
+    std::string data( static_cast<size_t>( fsize ), '\0' );
+    if( !ifs.read( data.data(), static_cast<std::streamsize>( fsize ) ) )
+        return false;
+
+    std::unordered_map<int, VECTOR3D> cartesianPts;
+    std::vector<int>                  vertexRefs;
+    cartesianPts.reserve( 1024 );
+    vertexRefs.reserve( 1024 );
+
+    const char*  buf = data.data();
+    const size_t n   = data.size();
+    size_t       i   = 0;
+
+    while( i < n )
+    {
+        const size_t pos = data.find( '#', i );
+        if( pos == std::string::npos )
+            break;
+
+        if( pos > 0 )
+        {
+            const char prev = buf[pos - 1];
+            if( prev != '\n' && prev != '\r' && prev != ' ' && prev != '\t' && prev != ';' )
+            {
+                i = pos + 1;
+                continue;
+            }
+        }
+
+        size_t j = pos + 1;
+        int    eid = 0;
+        while( j < n && buf[j] >= '0' && buf[j] <= '9' )
+        {
+            eid = eid * 10 + ( buf[j] - '0' );
+            ++j;
+        }
+
+        if( j == pos + 1 )
+        {
+            i = pos + 1;
+            continue;
+        }
+
+        while( j < n && ( buf[j] == ' ' || buf[j] == '\t' || buf[j] == '\r' || buf[j] == '\n' ) )
+            ++j;
+
+        if( j >= n || buf[j] != '=' )
+        {
+            i = j;
+            continue;
+        }
+        ++j;
+
+        while( j < n && ( buf[j] == ' ' || buf[j] == '\t' || buf[j] == '\r' || buf[j] == '\n' ) )
+            ++j;
+
+        const size_t tStart = j;
+        while( j < n && ( std::isalnum( static_cast<unsigned char>( buf[j] ) ) || buf[j] == '_' ) )
+            ++j;
+
+        const size_t tLen = j - tStart;
+
+        size_t semi = j;
+        bool   inSq = false;
+        while( semi < n )
+        {
+            const char ch = buf[semi];
+            if( ch == '\'' )
+                inSq = !inSq;
+            else if( !inSq && ch == ';' )
+                break;
+            ++semi;
+        }
+
+        if( semi >= n )
+            break;
+
+        if( tLen == 15 && std::memcmp( buf + tStart, "CARTESIAN_POINT", 15 ) == 0 )
+        {
+            size_t lp = std::string::npos;
+            for( size_t k = semi; k > j; --k )
+            {
+                if( buf[k - 1] == '(' )
+                {
+                    lp = k - 1;
+                    break;
+                }
+            }
+
+            if( lp != std::string::npos )
+            {
+                const size_t rp = data.find( ')', lp + 1 );
+                if( rp != std::string::npos && rp < semi )
+                {
+                    const size_t c1 = data.find( ',', lp + 1 );
+                    const size_t c2 = ( c1 != std::string::npos && c1 < rp ) ? data.find( ',', c1 + 1 ) : std::string::npos;
+                    if( c1 != std::string::npos && c2 != std::string::npos && c2 < rp )
+                    {
+                        double x = 0.0, y = 0.0, z = 0.0;
+                        if( lantuParseDoubleAscii( buf + lp + 1, buf + c1, x )
+                            && lantuParseDoubleAscii( buf + c1 + 1, buf + c2, y )
+                            && lantuParseDoubleAscii( buf + c2 + 1, buf + rp, z ) )
+                        {
+                            cartesianPts[eid] = VECTOR3D( x, y, z );
+                        }
+                    }
+                }
+            }
+        }
+        else if( tLen == 12 && std::memcmp( buf + tStart, "VERTEX_POINT", 12 ) == 0 )
+        {
+            size_t k = j;
+            while( k < semi )
+            {
+                const size_t hp = data.find( '#', k );
+                if( hp == std::string::npos || hp >= semi )
+                    break;
+
+                size_t m   = hp + 1;
+                int    ref = 0;
+                while( m < semi && buf[m] >= '0' && buf[m] <= '9' )
+                {
+                    ref = ref * 10 + ( buf[m] - '0' );
+                    ++m;
+                }
+
+                if( m > hp + 1 )
+                    vertexRefs.push_back( ref );
+
+                k = m;
+            }
+        }
+
+        i = semi + 1;
+    }
+
+    aOutVertices.reserve( vertexRefs.size() );
+    for( int ref : vertexRefs )
+    {
+        auto it = cartesianPts.find( ref );
+        if( it != cartesianPts.end() )
+            aOutVertices.push_back( it->second );
+    }
+
+    if( aOutVertices.size() < 3 )
+    {
+        aOutVertices.clear();
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock( s_lantuStepCacheMutex );
+        s_lantuStepVertexCache[cacheKey] = LANTU_STEP_VERTEX_CACHE{ fsize, mtimeTick, aOutVertices };
+    }
+
+    return true;
+}
+
+
+static wxString lantuResolveStepModelPath( const wxString& aModelFilename,
+                                           const wxString& aLibUri,
+                                           const wxString& aProjectDir,
+                                           const wxString& aBoardDir )
+{
+    if( aModelFilename.IsEmpty() )
+        return wxEmptyString;
+
+    wxString raw = aModelFilename;
+    if( !aProjectDir.IsEmpty() )
+    {
+        raw.Replace( wxS( "${KIPRJMOD}" ), aProjectDir );
+        raw.Replace( wxS( "$(KIPRJMOD)" ), aProjectDir );
+    }
+
+    raw = wxExpandEnvVars( raw );
+    raw.Replace( wxS( "\\" ), wxS( "/" ) );
+
+    auto checkStepCandidate = []( const wxString& aPath ) -> wxString
+    {
+        if( aPath.IsEmpty() )
+            return wxEmptyString;
+
+        wxFileName fn( aPath );
+        fn.Normalize( wxPATH_NORM_DOTS | wxPATH_NORM_ABSOLUTE );
+        wxString ext = fn.GetExt().Lower();
+
+        if( ( ext == wxS( "step" ) || ext == wxS( "stp" ) ) && fn.FileExists() )
+            return fn.GetFullPath();
+
+        if( ext == wxS( "wrl" ) )
+        {
+            wxFileName stepFn( fn );
+            stepFn.SetExt( wxS( "step" ) );
+            if( stepFn.FileExists() )
+                return stepFn.GetFullPath();
+
+            stepFn.SetExt( wxS( "stp" ) );
+            if( stepFn.FileExists() )
+                return stepFn.GetFullPath();
+        }
+
+        return wxEmptyString;
+    };
+
+    if( wxString direct = checkStepCandidate( raw ); !direct.IsEmpty() )
+        return direct;
+
+    wxFileName rawFn( raw );
+    wxString   baseName = rawFn.GetFullName();
+
+    std::vector<wxString> baseDirs;
+    auto pushDir = [&]( const wxString& aDir )
+    {
+        if( !aDir.IsEmpty() )
+            baseDirs.push_back( aDir );
+    };
+
+    if( !aLibUri.IsEmpty() )
+    {
+        pushDir( aLibUri );
+        wxFileName libParent( aLibUri, wxEmptyString );
+        libParent.RemoveLastDir();
+        pushDir( libParent.GetPath() );
+    }
+
+    pushDir( aProjectDir );
+    pushDir( aBoardDir );
+
+    wxString tempDir = wxFileName::GetTempDir();
+    if( !tempDir.IsEmpty() )
+    {
+        const wxString sep = wxFileName::GetPathSeparator();
+        pushDir( tempDir + sep + wxS( "LantuBOM.pretty" ) );
+        pushDir( tempDir + sep + wxS( "LantuBOM.pretty" ) + sep + wxS( "packages3d" ) );
+        pushDir( tempDir + sep + wxS( "packages3d" ) );
+        pushDir( tempDir );
+    }
+
+    const wxString sep = wxFileName::GetPathSeparator();
+
+    for( const wxString& dir : baseDirs )
+    {
+        if( !rawFn.IsAbsolute() )
+        {
+            if( wxString hit = checkStepCandidate( dir + sep + raw ); !hit.IsEmpty() )
+                return hit;
+        }
+
+        if( !baseName.IsEmpty() )
+        {
+            if( wxString hit = checkStepCandidate( dir + sep + wxS( "packages3d" ) + sep + baseName ); !hit.IsEmpty() )
+                return hit;
+
+            if( wxString hit = checkStepCandidate( dir + sep + baseName ); !hit.IsEmpty() )
+                return hit;
+        }
+    }
+
+    return wxEmptyString;
+}
+
+
+static bool lantuIsTargetLantuFootprint( const FOOTPRINT* aFp, const wxString& aLibUri )
+{
+    if( !aFp )
+        return false;
+
+    wxString nick = aFp->GetFPID().GetLibNickname();
+    if( nick.CmpNoCase( wxS( "LantuBOM" ) ) == 0 )
+        return true;
+
+    if( !aLibUri.IsEmpty() && aLibUri.Lower().Contains( wxS( "lantubom" ) ) )
+        return true;
+
+    for( const FP_3DMODEL& m : aFp->Models() )
+    {
+        wxString low = m.m_Filename.Lower();
+        if( low.Contains( wxS( "lantubom" ) )
+            || low.StartsWith( wxS( "packages3d/" ) )
+            || low.StartsWith( wxS( "packages3d\\" ) ) )
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+
+static bool lantuAlignFootprint3DModels( FOOTPRINT* aFp,
+                                         const wxString& aLibUri,
+                                         const wxString& aProjectDir,
+                                         const wxString& aBoardDir )
+{
+    if( !aFp || aFp->Models().empty() || !lantuIsTargetLantuFootprint( aFp, aLibUri ) )
+        return false;
+
+    // 1. 提取只读局部坐标下的焊盘与丝印/装配框包围盒（绝不修改原封装位置、旋转、焊盘）
+    const FOOTPRINT*           inspectFp = aFp;
+    std::unique_ptr<FOOTPRINT> localClone;
+    const bool                 isFlipped = aFp->IsFlipped();
+    const bool                 needsNorm = isFlipped
+                                           || aFp->GetPosition() != VECTOR2I( 0, 0 )
+                                           || aFp->GetOrientation() != ANGLE_0;
+
+    if( needsNorm )
+    {
+        localClone.reset( static_cast<FOOTPRINT*>( aFp->Clone() ) );
+        localClone->SetParent( nullptr );
+        localClone->SetParentGroup( nullptr );
+        localClone->SetPosition( VECTOR2I( 0, 0 ) );
+        localClone->SetOrientation( ANGLE_0 );
+        inspectFp = localClone.get();
+    }
+
+    const double iuPerMm = static_cast<double>( pcbIUScale.mmToIU( 1.0 ) );
+    if( iuPerMm <= 0.0 )
+        return false;
+
+    double padX0 = std::numeric_limits<double>::max();
+    double padX1 = std::numeric_limits<double>::lowest();
+    double padY0 = std::numeric_limits<double>::max();
+    double padY1 = std::numeric_limits<double>::lowest();
+    bool   hasPads  = false;
+    bool   isAllSmd = true;
+
+    auto mergeLocalBox = [&]( const BOX2I& aBox, double& rX0, double& rX1, double& rY0, double& rY1, bool& rHas )
+    {
+        const double x0 = static_cast<double>( std::min( aBox.GetLeft(), aBox.GetRight() ) ) / iuPerMm;
+        const double x1 = static_cast<double>( std::max( aBox.GetLeft(), aBox.GetRight() ) ) / iuPerMm;
+        double       y0 = static_cast<double>( std::min( aBox.GetTop(), aBox.GetBottom() ) ) / iuPerMm;
+        double       y1 = static_cast<double>( std::max( aBox.GetTop(), aBox.GetBottom() ) ) / iuPerMm;
+
+        if( isFlipped )
+        {
+            const double ny0 = -y1;
+            const double ny1 = -y0;
+            y0 = ny0;
+            y1 = ny1;
+        }
+
+        rX0  = std::min( rX0, x0 );
+        rX1  = std::max( rX1, x1 );
+        rY0  = std::min( rY0, y0 );
+        rY1  = std::max( rY1, y1 );
+        rHas = true;
+    };
+
+    for( const PAD* pad : inspectFp->Pads() )
+    {
+        if( !pad )
+            continue;
+
+        if( pad->HasHole() )
+            isAllSmd = false;
+
+        mergeLocalBox( pad->GetBoundingBox(), padX0, padX1, padY0, padY1, hasPads );
+    }
+
+    if( !hasPads )
+        return false;
+
+    const double padCx    = 0.5 * ( padX0 + padX1 );
+    const double padCy    = 0.5 * ( padY0 + padY1 );
+    const double padSpanX = padX1 - padX0;
+    const double padSpanY = padY1 - padY0;
+
+    double silkX0 = std::numeric_limits<double>::max();
+    double silkX1 = std::numeric_limits<double>::lowest();
+    double silkY0 = std::numeric_limits<double>::max();
+    double silkY1 = std::numeric_limits<double>::lowest();
+    bool   hasSilk = false;
+
+    const PCB_LAYER_ID targetSilk = isFlipped ? B_SilkS : F_SilkS;
+    const PCB_LAYER_ID targetFab  = isFlipped ? B_Fab : F_Fab;
+
+    auto scanGraphics = [&]( const auto& aFpRef )
+    {
+        if constexpr( requires { aFpRef.GraphicalItems(); } )
+        {
+            for( const BOARD_ITEM* item : aFpRef.GraphicalItems() )
+            {
+                if( !item )
+                    continue;
+
+                const KICAD_T t = item->Type();
+                if( t == PCB_TEXT_T || t == PCB_FIELD_T || t == PCB_TEXTBOX_T )
+                    continue;
+
+                const PCB_LAYER_ID layer = item->GetLayer();
+                if( layer != targetSilk && layer != targetFab )
+                    continue;
+
+                mergeLocalBox( item->GetBoundingBox(), silkX0, silkX1, silkY0, silkY1, hasSilk );
+            }
+        }
+    };
+    scanGraphics( *inspectFp );
+
+    const double fpX0   = hasSilk ? std::min( padX0, silkX0 ) : padX0;
+    const double fpX1   = hasSilk ? std::max( padX1, silkX1 ) : padX1;
+    const double fpY0   = hasSilk ? std::min( padY0, silkY0 ) : padY0;
+    const double fpY1   = hasSilk ? std::max( padY1, silkY1 ) : padY1;
+    const double fpCx3d = 0.5 * ( fpX0 + fpX1 );
+    const double fpCy3d = -0.5 * ( fpY0 + fpY1 ); // KiCad 3D 坐标 Y_3d = -Y_pcb
+
+    const double silkCx     = hasSilk ? 0.5 * ( silkX0 + silkX1 ) : padCx;
+    const double silkCy     = hasSilk ? 0.5 * ( silkY0 + silkY1 ) : padCy;
+    const double silkSpanX  = hasSilk ? ( silkX1 - silkX0 ) : padSpanX;
+    const double silkSpanY  = hasSilk ? ( silkY1 - silkY0 ) : padSpanY;
+    const double silkPadAsym = hasSilk ? std::hypot( silkCx - padCx, silkCy - padCy ) : 0.0;
+
+    wxString fpNameUpper = aFp->GetFPID().GetLibItemName().wx_str();
+    fpNameUpper.MakeUpper();
+
+    constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+    bool             anyChanged = false;
+
+    // 2. 逐个校准该封装的 3D 模型偏移（仅修改 m_Offset，不动任何其他属性）
+    for( FP_3DMODEL& model : aFp->Models() )
+    {
+        wxString stepPath = lantuResolveStepModelPath( model.m_Filename, aLibUri, aProjectDir, aBoardDir );
+        if( stepPath.IsEmpty() )
+            continue;
+
+        std::vector<VECTOR3D> rawVerts;
+        if( !lantuLoadStepVertices( stepPath, rawVerts ) )
+            continue;
+
+        const double sx = ( model.m_Scale.x != 0.0 ) ? model.m_Scale.x : 1.0;
+        const double sy = ( model.m_Scale.y != 0.0 ) ? model.m_Scale.y : 1.0;
+        const double sz = ( model.m_Scale.z != 0.0 ) ? model.m_Scale.z : 1.0;
+
+        // 按 KiCad 3D 渲染器约定（逆旋转 -rx, -ry, -rz，顺序 Rz * Ry * Rx）计算旋转后包围盒
+        const double ax = -model.m_Rotation.x * kDegToRad;
+        const double ay = -model.m_Rotation.y * kDegToRad;
+        const double az = -model.m_Rotation.z * kDegToRad;
+
+        const double cax = std::cos( ax ), sax = std::sin( ax );
+        const double cay = std::cos( ay ), say = std::sin( ay );
+        const double caz = std::cos( az ), saz = std::sin( az );
+
+        double xMinR = std::numeric_limits<double>::max();
+        double xMaxR = std::numeric_limits<double>::lowest();
+        double yMinR = std::numeric_limits<double>::max();
+        double yMaxR = std::numeric_limits<double>::lowest();
+        double zMinR = std::numeric_limits<double>::max();
+        double zMaxR = std::numeric_limits<double>::lowest();
+        size_t aboveSeatingCount = 0;
+
+        for( const VECTOR3D& v : rawVerts )
+        {
+            const double px = v.x * sx;
+            const double py = v.y * sy;
+            const double pz = v.z * sz;
+
+            // Rx
+            const double x1 = px;
+            const double y1 = cax * py - sax * pz;
+            const double z1 = sax * py + cax * pz;
+
+            // Ry
+            const double x2 = cay * x1 + say * z1;
+            const double y2 = y1;
+            const double z2 = -say * x1 + cay * z1;
+
+            // Rz
+            const double x3 = caz * x2 - saz * y2;
+            const double y3 = saz * x2 + caz * y2;
+            const double z3 = z2;
+
+            xMinR = std::min( xMinR, x3 );
+            xMaxR = std::max( xMaxR, x3 );
+            yMinR = std::min( yMinR, y3 );
+            yMaxR = std::max( yMaxR, y3 );
+            zMinR = std::min( zMinR, z3 );
+            zMaxR = std::max( zMaxR, z3 );
+
+            if( z3 >= -0.05 )
+                ++aboveSeatingCount;
+        }
+
+        const double cxRot      = 0.5 * ( xMinR + xMaxR );
+        const double cyRot      = 0.5 * ( yMinR + yMaxR );
+        const double modelSpanX = xMaxR - xMinR;
+        const double modelSpanY = yMaxR - yMinR;
+        const double aboveRatio = static_cast<double>( aboveSeatingCount ) / static_cast<double>( rawVerts.size() );
+
+        double target2dX = padCx;
+        double target2dY = padCy;
+        if( hasSilk )
+        {
+            const double errPad  = std::abs( modelSpanX - padSpanX ) + std::abs( modelSpanY - padSpanY );
+            const double errSilk = std::abs( modelSpanX - silkSpanX ) + std::abs( modelSpanY - silkSpanY );
+            if( errSilk + 0.35 < errPad )
+            {
+                target2dX = silkCx;
+                target2dY = silkCy;
+            }
+        }
+
+        const double tx3d = target2dX;
+        const double ty3d = -target2dY;
+
+        auto modelCenterErrToFp = [&]( double aCandOx, double aCandOy ) -> double
+        {
+            return std::hypot( ( cxRot + aCandOx ) - fpCx3d, ( cyRot + aCandOy ) - fpCy3d );
+        };
+
+        const double oldOxMm = model.m_Offset.x;
+        const double oldOyMm = model.m_Offset.y;
+        const double oldOzMm = model.m_Offset.z;
+
+        const bool isAsymmetricConn =
+                ( !isAllSmd )
+                || ( silkPadAsym > 0.60 )
+                || fpNameUpper.Contains( wxS( "CONN" ) )
+                || fpNameUpper.Contains( wxS( "USB" ) )
+                || fpNameUpper.Contains( wxS( "FPC" ) )
+                || fpNameUpper.Contains( wxS( "FFC" ) )
+                || fpNameUpper.Contains( wxS( "JACK" ) )
+                || fpNameUpper.Contains( wxS( "RJ45" ) )
+                || fpNameUpper.Contains( wxS( "HDR" ) )
+                || fpNameUpper.Contains( wxS( "HEADER" ) )
+                || fpNameUpper.Contains( wxS( "SW-" ) )
+                || fpNameUpper.Contains( wxS( "KEY-" ) )
+                || fpNameUpper.Contains( wxS( "RELAY" ) );
+
+        const bool xyEccentric = ( std::hypot( cxRot, cyRot ) > 0.15 );
+
+        double newOxMm = oldOxMm;
+        double newOyMm = oldOyMm;
+        double newOzMm = oldOzMm;
+
+        if( !isAllSmd )
+        {
+            // 插件器件：检测 JLC2KiCadLib (WRL归一化负向Z偏移) 与原生 STEP 负向引脚坐标叠加造成的双重穿板下沉
+            const bool zDoubleShifted = ( zMinR < -0.25 && zMaxR > 0.25 && oldOzMm <= zMinR * 0.55 );
+
+            if( zDoubleShifted )
+            {
+                const double diffZ = oldOzMm - zMinR;
+                if( std::abs( diffZ ) <= 0.35 || ( diffZ > 0.0 && aboveRatio >= 0.65 ) )
+                    newOzMm = 0.0;
+                else
+                    newOzMm = diffZ;
+
+                if( xyEccentric )
+                {
+                    const double errKeep = modelCenterErrToFp( oldOxMm, oldOyMm );
+                    const double errComp = modelCenterErrToFp( oldOxMm - cxRot, oldOyMm - cyRot );
+                    if( errComp < errKeep )
+                    {
+                        newOxMm = oldOxMm - cxRot;
+                        newOyMm = oldOyMm - cyRot;
+                    }
+                }
+            }
+            else
+            {
+                if( xyEccentric && ( std::abs( oldOxMm ) > 0.05 || std::abs( oldOyMm ) > 0.05 ) )
+                {
+                    const double errKeep = modelCenterErrToFp( oldOxMm, oldOyMm );
+                    const double errComp = modelCenterErrToFp( oldOxMm - cxRot, oldOyMm - cyRot );
+                    if( errComp + 0.35 < errKeep && errComp < 0.80 )
+                    {
+                        newOxMm = oldOxMm - cxRot;
+                        newOyMm = oldOyMm - cyRot;
+                    }
+                }
+
+                // 极端异常兜底（整体高空悬空 > 3mm 或完全埋入板底 < -3mm）
+                if( ( zMinR + newOzMm ) > 3.0 && zMinR >= -0.05 )
+                    newOzMm = -zMinR;
+                else if( ( zMaxR + newOzMm ) < -3.0 )
+                    newOzMm = -zMinR;
+            }
+        }
+        else
+        {
+            // 纯贴片器件 (SMD)：底面精准贴合 PCB 顶面 (Z = 0)
+            newOzMm = -zMinR;
+
+            const bool hasNativeXy = ( std::abs( oldOxMm ) > 0.01 || std::abs( oldOyMm ) > 0.01 );
+            if( isAsymmetricConn && hasNativeXy )
+            {
+                const double errKeep = modelCenterErrToFp( oldOxMm, oldOyMm );
+                const double errComp = modelCenterErrToFp( oldOxMm - cxRot, oldOyMm - cyRot );
+                if( xyEccentric && errComp + 0.35 < errKeep && errComp < 0.80 )
+                {
+                    newOxMm = oldOxMm - cxRot;
+                    newOyMm = oldOyMm - cyRot;
+                }
+            }
+            else
+            {
+                newOxMm = tx3d - cxRot;
+                newOyMm = ty3d - cyRot;
+            }
+        }
+
+        if( std::abs( newOxMm - oldOxMm ) > 0.01
+            || std::abs( newOyMm - oldOyMm ) > 0.01
+            || std::abs( newOzMm - oldOzMm ) > 0.01 )
+        {
+            model.m_Offset.x = newOxMm;
+            model.m_Offset.y = newOyMm;
+            model.m_Offset.z = newOzMm;
+            anyChanged       = true;
+        }
+    }
+
+    return anyChanged;
+}
+
+} // namespace
+
+static int lantuAlignBoard3DModels( BOARD* aBoard, const wxString& aProjectDir )
+{
+    if( !aBoard )
+        return 0;
+
+    wxString boardDir;
+    if( !aBoard->GetFileName().IsEmpty() )
+        boardDir = wxFileName( aBoard->GetFileName() ).GetPath();
+
+    int alignedCount = 0;
+
+    for( FOOTPRINT* fp : aBoard->Footprints() )
+    {
+        if( lantuAlignFootprint3DModels( fp, wxEmptyString, aProjectDir, boardDir ) )
+            ++alignedCount;
+    }
+
+    return alignedCount;
+}
 
 // LantuEDA 单窗口多标签协同：通知主外壳激活指定编辑器标签页
 static constexpr int ID_LANTU_ACTIVATE_TAB = 59901;
@@ -2196,6 +2924,9 @@ void PCB_EDIT_FRAME::OnBoardLoaded()
         // STEP sibling.  Leaves ambiguous cases for the infobar below.
         DIALOG_MIGRATE_3D_MODELS::AutoMigrateByFilename( this );
 
+        // LantuEDA: 自动校准存量 LantuBOM 封装的 3D 视觉偏移（仅改 m_Offset，不动焊盘与贴片坐标）
+        lantuAlignBoard3DModels( GetBoard(), Prj().GetProjectPath() );
+
         if( int unresolved = DIALOG_MIGRATE_3D_MODELS::CountUnresolvedWrlReferences( this ) )
         {
             wxString msg = _( "WRL 3D model could not be matched to equivalent STEP model." );
@@ -2384,6 +3115,9 @@ void PCB_EDIT_FRAME::HardRedraw()
 {
     // The libraries were read once and then cached. A refresh is where they need to be refreshed
     PROJECT_PCB::FootprintLibAdapter( &Prj() )->RefreshChangedLibraries();
+
+    // LantuEDA: 刷新 3D 视图前确保新引入/存量 LantuBOM 封装的 3D 视觉偏移已贴板对齐
+    lantuAlignBoard3DModels( GetBoard(), Prj().GetProjectPath() );
 
     Update3DView( true, true );
 
