@@ -44,6 +44,107 @@
 #include <set>
 
 
+namespace
+{
+
+// 🌟 蓝兔智营：将 KiCad 底层标准层名映射为界面中文显示名（与右侧外观面板保持一致）
+// 注意：仅用于 UI 显示，保存回 .kicad_pcb 时自动还原为标准英文层名，确保自动布线(.dsn)与文件格式 100% 兼容
+static wxString lantuDefaultCnLayerName( PCB_LAYER_ID aLayer )
+{
+    switch( aLayer )
+    {
+    case F_Cu:      return wxString::FromUTF8( "顶层" );
+    case B_Cu:      return wxString::FromUTF8( "底层" );
+    case F_SilkS:   return wxString::FromUTF8( "顶层丝印层" );
+    case B_SilkS:   return wxString::FromUTF8( "底层丝印层" );
+    case Edge_Cuts: return wxString::FromUTF8( "边框层 (板框)" );
+    case F_Mask:    return wxString::FromUTF8( "顶层阻焊层" );
+    case B_Mask:    return wxString::FromUTF8( "底层阻焊层" );
+    case F_Paste:   return wxString::FromUTF8( "顶层锡膏层" );
+    case B_Paste:   return wxString::FromUTF8( "底层锡膏层" );
+    case F_CrtYd:   return wxString::FromUTF8( "顶层占位层" );
+    case B_CrtYd:   return wxString::FromUTF8( "底层占位层" );
+    case F_Fab:     return wxString::FromUTF8( "顶层装配层" );
+    case B_Fab:     return wxString::FromUTF8( "底层装配层" );
+    case Margin:    return wxString::FromUTF8( "板边禁布区" );
+    case Dwgs_User: return wxString::FromUTF8( "文档层" );
+    case Cmts_User: return wxString::FromUTF8( "注释层" );
+    case Eco1_User: return wxString::FromUTF8( "机械层1" );
+    case Eco2_User: return wxString::FromUTF8( "机械层2" );
+    case F_Adhes:   return wxString::FromUTF8( "顶层红胶层" );
+    case B_Adhes:   return wxString::FromUTF8( "底层红胶层" );
+    default:        break;
+    }
+
+    wxString stdName = LSET::Name( aLayer );
+
+    // 内层铜皮 In1.Cu ~ In30.Cu -> 内层1 ~ 内层30
+    if( stdName.StartsWith( wxS( "In" ) ) && stdName.EndsWith( wxS( ".Cu" ) ) && stdName.Length() > 5 )
+    {
+        wxString idxStr = stdName.Mid( 2, stdName.Length() - 5 );
+        return wxString::FromUTF8( "内层" ) + idxStr;
+    }
+
+    // 用户自定义层 User.1 ~ User.45 -> 自定义层1 ~ 自定义层45
+    if( stdName.StartsWith( wxS( "User." ) ) && stdName.Length() > 5 )
+    {
+        wxString idxStr = stdName.Mid( 5 );
+        return wxString::FromUTF8( "自定义层" ) + idxStr;
+    }
+
+    return stdName;
+}
+
+
+static bool lantuIsStandardLayerName( PCB_LAYER_ID aLayer, const wxString& aName )
+{
+    if( aName.IsEmpty() || aName == LSET::Name( aLayer ) || aName == LayerName( aLayer ) )
+        return true;
+
+    // 兼容历史版本短层名
+    switch( aLayer )
+    {
+    case F_SilkS:   return aName == wxS( "F.SilkS" ) || aName == wxS( "F.Silkscreen" );
+    case B_SilkS:   return aName == wxS( "B.SilkS" ) || aName == wxS( "B.Silkscreen" );
+    case F_CrtYd:   return aName == wxS( "F.CrtYd" ) || aName == wxS( "F.Courtyard" );
+    case B_CrtYd:   return aName == wxS( "B.CrtYd" ) || aName == wxS( "B.Courtyard" );
+    case F_Adhes:   return aName == wxS( "F.Adhes" ) || aName == wxS( "F.Adhesive" );
+    case B_Adhes:   return aName == wxS( "B.Adhes" ) || aName == wxS( "B.Adhesive" );
+    case Dwgs_User: return aName == wxS( "Dwgs.User" ) || aName == wxS( "User.Drawings" );
+    case Cmts_User: return aName == wxS( "Cmts.User" ) || aName == wxS( "User.Comments" );
+    case Eco1_User: return aName == wxS( "Eco1.User" ) || aName == wxS( "User.Eco1" );
+    case Eco2_User: return aName == wxS( "Eco2.User" ) || aName == wxS( "User.Eco2" );
+    default:        return false;
+    }
+}
+
+
+static wxString lantuToDisplayLayerName( PCB_LAYER_ID aLayer, const wxString& aBoardName )
+{
+    if( lantuIsStandardLayerName( aLayer, aBoardName ) )
+        return lantuDefaultCnLayerName( aLayer );
+
+    return aBoardName;
+}
+
+
+static wxString lantuResolveSavedLayerName( PCB_LAYER_ID aLayer, const wxString& aUiName,
+                                            const wxString& aCurrentBoardName )
+{
+    if( aUiName == lantuDefaultCnLayerName( aLayer ) )
+    {
+        if( lantuIsStandardLayerName( aLayer, aCurrentBoardName ) && !aCurrentBoardName.IsEmpty() )
+            return aCurrentBoardName;
+
+        return LSET::Name( aLayer );
+    }
+
+    return aUiName;
+}
+
+} // namespace
+
+
 /**
  * Configure a layer checkbox to be mandatory and disabled.
  */
@@ -129,7 +230,7 @@ void PANEL_SETUP_LAYERS::initialize_front_tech_layers()
                                 | wxRESERVE_SPACE_EVEN_IF_HIDDEN,
                         5 );
 
-    m_CrtYdFrontName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( F_CrtYd ),
+    m_CrtYdFrontName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( F_CrtYd ),
                                        wxDefaultPosition, wxDefaultSize, 0 );
     m_CrtYdFrontName->SetMinSize( wxSize( 160, -1 ) );
 
@@ -151,7 +252,7 @@ void PANEL_SETUP_LAYERS::initialize_front_tech_layers()
     m_LayersSizer->Add( m_FabFrontCheckBox, 0,
                         wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    m_FabFrontName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( F_Fab ),
+    m_FabFrontName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( F_Fab ),
                                      wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_FabFrontName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -169,7 +270,7 @@ void PANEL_SETUP_LAYERS::initialize_front_tech_layers()
     m_LayersSizer->Add( m_AdhesFrontCheckBox, 0,
                         wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    m_AdhesFrontName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( F_Adhes ),
+    m_AdhesFrontName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( F_Adhes ),
                                        wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_AdhesFrontName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -187,7 +288,7 @@ void PANEL_SETUP_LAYERS::initialize_front_tech_layers()
     m_LayersSizer->Add( m_SoldPFrontCheckBox, 0,
                         wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    m_SoldPFrontName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( F_Paste ),
+    m_SoldPFrontName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( F_Paste ),
                                        wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_SoldPFrontName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -205,7 +306,7 @@ void PANEL_SETUP_LAYERS::initialize_front_tech_layers()
     m_LayersSizer->Add( m_SilkSFrontCheckBox, 0,
                         wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    m_SilkSFrontName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( F_SilkS ),
+    m_SilkSFrontName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( F_SilkS ),
                                        wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_SilkSFrontName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -223,7 +324,7 @@ void PANEL_SETUP_LAYERS::initialize_front_tech_layers()
     m_LayersSizer->Add( m_MaskFrontCheckBox, 0,
                         wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    m_MaskFrontName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( F_Mask ),
+    m_MaskFrontName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( F_Mask ),
                                       wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_MaskFrontName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -247,7 +348,7 @@ void PANEL_SETUP_LAYERS::initialize_back_tech_layers()
     m_LayersSizer->Add( m_MaskBackCheckBox, 0,
                         wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    m_MaskBackName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( B_Mask ),
+    m_MaskBackName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( B_Mask ),
                                      wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_MaskBackName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -265,7 +366,7 @@ void PANEL_SETUP_LAYERS::initialize_back_tech_layers()
     m_LayersSizer->Add( m_SilkSBackCheckBox, 0,
                         wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    m_SilkSBackName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( B_SilkS ),
+    m_SilkSBackName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( B_SilkS ),
                                       wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_SilkSBackName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -283,7 +384,7 @@ void PANEL_SETUP_LAYERS::initialize_back_tech_layers()
     m_LayersSizer->Add( m_SoldPBackCheckBox, 0,
                         wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    m_SoldPBackName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( B_Paste ),
+    m_SoldPBackName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( B_Paste ),
                                       wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_SoldPBackName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -301,7 +402,7 @@ void PANEL_SETUP_LAYERS::initialize_back_tech_layers()
     m_LayersSizer->Add( m_AdhesBackCheckBox, 0,
                         wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    m_AdhesBackName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( B_Adhes ),
+    m_AdhesBackName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( B_Adhes ),
                                       wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_AdhesBackName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -319,7 +420,7 @@ void PANEL_SETUP_LAYERS::initialize_back_tech_layers()
     m_LayersSizer->Add( m_FabBackCheckBox, 0,
                         wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    m_FabBackName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( B_Fab ),
+    m_FabBackName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( B_Fab ),
                                     wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_FabBackName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -337,7 +438,7 @@ void PANEL_SETUP_LAYERS::initialize_back_tech_layers()
                                 | wxRESERVE_SPACE_EVEN_IF_HIDDEN,
                         5 );
 
-    m_CrtYdBackName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( B_CrtYd ),
+    m_CrtYdBackName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( B_CrtYd ),
                                       wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_CrtYdBackName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -355,7 +456,7 @@ void PANEL_SETUP_LAYERS::initialize_back_tech_layers()
                                 | wxRESERVE_SPACE_EVEN_IF_HIDDEN,
                         5 );
 
-    m_PCBEdgesName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( Edge_Cuts ),
+    m_PCBEdgesName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( Edge_Cuts ),
                                      wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_PCBEdgesName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -372,7 +473,7 @@ void PANEL_SETUP_LAYERS::initialize_back_tech_layers()
                                 | wxRESERVE_SPACE_EVEN_IF_HIDDEN,
                         5 );
 
-    m_MarginName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( Margin ),
+    m_MarginName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( Margin ),
                                    wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_MarginName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -387,7 +488,7 @@ void PANEL_SETUP_LAYERS::initialize_back_tech_layers()
     m_LayersSizer->Add( m_Eco1CheckBox, 0,
                         wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    m_Eco1Name = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( Eco1_User ),
+    m_Eco1Name = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( Eco1_User ),
                                  wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_Eco1Name, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -401,7 +502,7 @@ void PANEL_SETUP_LAYERS::initialize_back_tech_layers()
     m_LayersSizer->Add( m_Eco2CheckBox, 0,
                         wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    m_Eco2Name = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( Eco2_User ),
+    m_Eco2Name = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( Eco2_User ),
                                  wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_Eco2Name, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -417,7 +518,7 @@ void PANEL_SETUP_LAYERS::initialize_back_tech_layers()
     m_LayersSizer->Add( m_CommentsCheckBox, 0,
                         wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    m_CommentsName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( Cmts_User ),
+    m_CommentsName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( Cmts_User ),
                                      wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_CommentsName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -433,7 +534,7 @@ void PANEL_SETUP_LAYERS::initialize_back_tech_layers()
     m_LayersSizer->Add( m_DrawingsCheckBox, 0,
                         wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    m_DrawingsName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( Dwgs_User ),
+    m_DrawingsName = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( Dwgs_User ),
                                      wxDefaultPosition, wxDefaultSize, 0 );
     m_LayersSizer->Add( m_DrawingsName, 0, wxEXPAND | wxRIGHT, 5 );
 
@@ -473,7 +574,7 @@ void PANEL_SETUP_LAYERS::initialize_layers_controls()
 
         m_LayersSizer->Add( cb, 0, wxALIGN_CENTER_HORIZONTAL|wxALIGN_CENTER_VERTICAL|wxLEFT, 5 );
 
-        wxTextCtrl* txt = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( *it ), wxDefaultPosition, wxDefaultSize, 0 );
+        wxTextCtrl* txt = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( *it ), wxDefaultPosition, wxDefaultSize, 0 );
         txt->SetToolTip( _("Layer Name") );
 
         m_LayersSizer->Add( txt, 0, wxEXPAND|wxRIGHT, 5 );
@@ -524,7 +625,7 @@ void PANEL_SETUP_LAYERS::append_user_layer( PCB_LAYER_ID aLayer )
                                      wxDefaultSize, 0 );
     m_LayersSizer->Add( cb, 0, wxALIGN_CENTER_HORIZONTAL | wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
 
-    wxTextCtrl* txt = new wxTextCtrl( m_LayersListPanel, wxID_ANY, LayerName( aLayer ),
+    wxTextCtrl* txt = new wxTextCtrl( m_LayersListPanel, wxID_ANY, lantuDefaultCnLayerName( aLayer ),
                                       wxDefaultPosition, wxDefaultSize, 0 );
     txt->SetToolTip( _( "Layer Name" ) );
     m_LayersSizer->Add( txt, 0, wxEXPAND | wxRIGHT, 5 );
@@ -635,7 +736,7 @@ void PANEL_SETUP_LAYERS::showBoardLayerNames()
 
         if( ctl )
         {
-            wxString lname = m_pcb->GetLayerName( layer );
+            wxString lname = lantuToDisplayLayerName( layer, m_pcb->GetLayerName( layer ) );
 
             if( auto textCtl = dynamic_cast<wxTextCtrl*>( ctl ) )
                 textCtl->ChangeValue( lname );     // wxTextCtrl
@@ -785,9 +886,10 @@ bool PANEL_SETUP_LAYERS::transferDataFromWindow()
 
     for( PCB_LAYER_ID layer : enabledLayers )
     {
-        wxString newLayerName = getName( layer )->GetValue();
+        wxString curBoardName = m_pcb->GetLayerName( layer );
+        wxString newLayerName = lantuResolveSavedLayerName( layer, getName( layer )->GetValue(), curBoardName );
 
-        if( m_pcb->GetLayerName( layer ) != newLayerName )
+        if( curBoardName != newLayerName )
         {
             m_pcb->SetLayerName( layer, newLayerName );
             modified = true;
@@ -836,9 +938,10 @@ bool PANEL_SETUP_LAYERS::transferDataFromWindow()
 
     for( PCB_LAYER_ID layer : layers )
     {
-        wxString newLayerName = getName( layer )->GetValue();
+        wxString curBoardName = m_pcb->GetLayerName( layer );
+        wxString newLayerName = lantuResolveSavedLayerName( layer, getName( layer )->GetValue(), curBoardName );
 
-        if( m_pcb->GetLayerName( layer ) != newLayerName )
+        if( curBoardName != newLayerName )
         {
             m_pcb->SetLayerName( layer, newLayerName );
             modified = true;
@@ -871,7 +974,7 @@ bool PANEL_SETUP_LAYERS::TransferDataFromWindow()
     if( !notremovableLayers.empty() )
     {
         for( PCB_LAYER_ID layer : notremovableLayers )
-            msg << m_pcb->GetLayerName( layer ) << wxT( "\n" );
+            msg << lantuToDisplayLayerName( layer, m_pcb->GetLayerName( layer ) ) << wxT( "\n" );
 
         if( !IsOK( parent, wxString::Format( _( "Footprints have some items on removed layers:\n"
                                                 "%s\n"
@@ -915,7 +1018,7 @@ bool PANEL_SETUP_LAYERS::TransferDataFromWindow()
                         itemDescriptions.push_back( wxString::Format( _( "Pad %s of %s on %s" ),
                                                                       pad->GetNumber(),
                                                                       footprint->GetReference(),
-                                                                      m_pcb->GetLayerName( layer ) ) );
+                                                                      lantuToDisplayLayerName( layer, m_pcb->GetLayerName( layer ) ) ) );
                     }
                 }
             }
@@ -970,8 +1073,9 @@ bool PANEL_SETUP_LAYERS::TransferDataFromWindow()
 
 bool PANEL_SETUP_LAYERS::testLayerNames()
 {
-    std::vector<wxString>    names;
-    wxTextCtrl*  ctl;
+    std::vector<wxString> names;
+    std::vector<wxString> resolvedNames;
+    wxTextCtrl*           ctl;
 
     for( PCB_LAYER_ID layer : LSET::AllLayersMask() )
     {
@@ -1013,6 +1117,8 @@ bool PANEL_SETUP_LAYERS::testLayerNames()
             return false;
         }
 
+        wxString resolved = lantuResolveSavedLayerName( layer, name, m_pcb->GetLayerName( layer ) );
+
         for( const wxString& existingName : names )
         {
             if( name == existingName )
@@ -1023,7 +1129,18 @@ bool PANEL_SETUP_LAYERS::testLayerNames()
             }
         }
 
+        for( const wxString& existingResolved : resolvedNames )
+        {
+            if( resolved == existingResolved )
+            {
+                wxString msg = wxString::Format(_( "Layer name '%s' already in use." ), name );
+                PAGED_DIALOG::GetDialog( this )->SetError( msg, this, ctl );
+                return false;
+            }
+        }
+
         names.push_back( name );
+        resolvedNames.push_back( resolved );
     }
 
     return true;
@@ -1166,7 +1283,7 @@ void PANEL_SETUP_LAYERS::addUserDefinedLayer( wxCommandEvent& aEvent )
             continue;
 
         wxArrayString available_user_layer;
-        available_user_layer.Add( LayerName( layer ) );
+        available_user_layer.Add( lantuDefaultCnLayerName( layer ) );
 
         list.emplace_back( available_user_layer );
     }
@@ -1190,7 +1307,7 @@ void PANEL_SETUP_LAYERS::addUserDefinedLayer( wxCommandEvent& aEvent )
 
     for( PCB_LAYER_ID layer2 : LSET::UserDefinedLayersMask().Seq() )
     {
-        if( LayerName( layer2 ) == dlg.GetTextSelection() )
+        if( lantuDefaultCnLayerName( layer2 ) == dlg.GetTextSelection() || LayerName( layer2 ) == dlg.GetTextSelection() )
         {
             layer = layer2;
             break;
@@ -1211,7 +1328,7 @@ void PANEL_SETUP_LAYERS::addUserDefinedLayer( wxCommandEvent& aEvent )
     wxTextCtrl* textCtrl = dynamic_cast<wxTextCtrl*>( ctl.name );
 
     wxCHECK( textCtrl, /* void */ );
-    textCtrl->ChangeValue( LSET::Name( layer ) );
+    textCtrl->ChangeValue( lantuDefaultCnLayerName( layer ) );
 
     wxChoice* userLayerType = dynamic_cast<wxChoice*>( ctl.choice );
 

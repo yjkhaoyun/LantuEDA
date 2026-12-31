@@ -137,7 +137,7 @@ DIALOG_BOARD_SETUP::DIALOG_BOARD_SETUP( PCB_EDIT_FRAME* aFrame, wxWindow* aParen
             [this]( wxWindow* aParent ) -> wxWindow*
             {
                 return new PANEL_SETUP_DRILL_CHART( aParent, m_frame );
-            }, _( "Drill Chart" ) );
+            }, wxString::FromUTF8( "钻孔表" ) );
 
     m_treebook->AddPage( new wxPanel( GetTreebook() ), _( "Text & Graphics" ) );
 
@@ -183,7 +183,7 @@ DIALOG_BOARD_SETUP::DIALOG_BOARD_SETUP( PCB_EDIT_FRAME* aFrame, wxWindow* aParen
             {
                 return new PANEL_SETUP_VIA_STACKS( aParent, m_frame );
             },
-            _( "Microvia Stacks" ) );
+            wxString::FromUTF8( "微孔叠层" ) );
 
     m_zonesPage = m_treebook->GetPageCount();
     m_treebook->AddLazySubPage(
