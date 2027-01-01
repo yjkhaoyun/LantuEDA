@@ -74,13 +74,19 @@
 #include <sync_sheet_pin/sheet_synchronization_agent.h>
 #include <string_utils.h>
 #include <wildcards_and_files_ext.h>
+#include <wx/ffile.h>
 #include <wx/filedlg.h>
+#include <wx/filename.h>
 #include <wx/msgdlg.h>
 #include <wx/utils.h>
 
 // 引入 WebView 和 JSON 解析器 (蓝兔智营专属)
 #include <wx/webview.h>
 #include <nlohmann/json.hpp>
+
+#ifdef __WXMSW__
+#include <wx/msw/wrapwin.h>
+#endif
 
 using SCOPED_DRAW_MODE = SCOPED_SET_RESET<SCH_DRAWING_TOOLS::MODE>;
 
@@ -350,6 +356,206 @@ static wxString encodeLantuOssUrlPath( const wxString& aRawUrl )
         out.append( raw, queryPos, std::string::npos );
 
     return wxString::FromUTF8( out.data(), out.size() );
+}
+
+// 校验下载的临时文件是否为有效的 KiCad 原理图符号文件，避免把代理/网关返回的 HTML/XML 报错页当成模型
+static bool isValidLantuSymbolFile( const wxString& aFilePath )
+{
+    if( !wxFileExists( aFilePath ) )
+        return false;
+
+    const wxULongLong fsize = wxFileName::GetSize( aFilePath );
+    if( fsize == wxInvalidSize || fsize == 0 )
+        return false;
+
+    wxFFile file( aFilePath, wxS( "rb" ) );
+    if( !file.IsOpened() )
+        return false;
+
+    char   buf[1024];
+    size_t nread = file.Read( buf, sizeof( buf ) );
+    if( nread == 0 )
+        return false;
+
+    std::string head( buf, nread );
+    return head.find( "(kicad_symbol_lib" ) != std::string::npos
+           || head.find( "(symbol" ) != std::string::npos;
+}
+
+#ifdef __WXMSW__
+// 🌟 Windows 原生 WinINet 下载通道（动态加载 urlmon.dll / wininet.dll，无需修改 CMakeLists）
+// 复用系统浏览器同款 TLS 证书与代理栈，彻底规避命令行 curl.exe 触发错误码 35 (SSL_CONNECT_ERROR)
+static bool downloadLantuFileWinInet( const wxString& aUrl, const wxString& aDestPath, wxString& aErrOut )
+{
+    if( wxFileExists( aDestPath ) )
+        wxRemoveFile( aDestPath );
+
+    if( HMODULE hWinInet = ::LoadLibraryW( L"wininet.dll" ) )
+    {
+        using FnDeleteUrlCacheEntryW = BOOL( WINAPI* )( LPCWSTR );
+        if( auto fnDeleteCache = reinterpret_cast<FnDeleteUrlCacheEntryW>(
+                    ::GetProcAddress( hWinInet, "DeleteUrlCacheEntryW" ) ) )
+        {
+            fnDeleteCache( aUrl.wc_str() );
+        }
+
+        ::FreeLibrary( hWinInet );
+    }
+
+    HMODULE hUrlMon = ::LoadLibraryW( L"urlmon.dll" );
+    if( !hUrlMon )
+    {
+        aErrOut = wxString::FromUTF8( "无法加载 urlmon.dll" );
+        return false;
+    }
+
+    using FnURLDownloadToFileW = HRESULT( WINAPI* )( void*, LPCWSTR, LPCWSTR, DWORD, void* );
+    auto fnDownload = reinterpret_cast<FnURLDownloadToFileW>(
+            ::GetProcAddress( hUrlMon, "URLDownloadToFileW" ) );
+
+    bool ok = false;
+    if( fnDownload )
+    {
+        HRESULT hr = fnDownload( nullptr, aUrl.wc_str(), aDestPath.wc_str(), 0, nullptr );
+        if( SUCCEEDED( hr ) && isValidLantuSymbolFile( aDestPath ) )
+        {
+            ok = true;
+        }
+        else
+        {
+            aErrOut = wxString::Format( wxS( "WinINet 0x%08lX" ), static_cast<unsigned long>( hr ) );
+        }
+    }
+    else
+    {
+        aErrOut = wxString::FromUTF8( "未找到 URLDownloadToFileW" );
+    }
+
+    ::FreeLibrary( hUrlMon );
+    return ok;
+}
+#endif
+
+static long runLantuCurlAttempt( const wxString& aCurlExe, const wxString& aExtraFlags,
+                                 const wxString& aUrl, const wxString& aDestPath, wxString& aErrOut )
+{
+    if( wxFileExists( aDestPath ) )
+        wxRemoveFile( aDestPath );
+
+    wxString cmd = wxString::Format(
+            wxS( "%s -sS -g -L -f %s --connect-timeout 8 --max-time 20 -o \"%s\" \"%s\"" ),
+            aCurlExe, aExtraFlags, aDestPath, aUrl );
+
+    wxArrayString outLines;
+    wxArrayString errLines;
+    long          rc = wxExecute( cmd, outLines, errLines, wxEXEC_SYNC | wxEXEC_HIDE_CONSOLE );
+
+    if( rc == 0 && isValidLantuSymbolFile( aDestPath ) )
+        return 0;
+
+    aErrOut.Clear();
+    for( const wxString& line : errLines )
+    {
+        wxString trimmed = line;
+        trimmed.Trim( true ).Trim( false );
+        if( !trimmed.IsEmpty() )
+        {
+            aErrOut = trimmed;
+            break;
+        }
+    }
+
+    if( rc == 0 && !isValidLantuSymbolFile( aDestPath ) )
+    {
+        if( aErrOut.IsEmpty() )
+            aErrOut = wxString::FromUTF8( "下载内容非有效符号文件" );
+        return -2;
+    }
+
+    return rc;
+}
+
+// 🌟 多通道容错下载：直连抗35 curl -> Windows 浏览器同款 WinINet -> 走代理 curl -> 通用兼容 curl
+static bool downloadLantuSymbolFile( const wxString& aRawUrl, const wxString& aDestPath,
+                                     long& aOutCode, wxString& aOutDetail )
+{
+    wxString rawUrl = aRawUrl;
+    rawUrl.Trim( true ).Trim( false );
+    rawUrl.Replace( wxS( "\"" ), wxS( "" ) );
+
+    wxString encodedUrl = encodeLantuOssUrlPath( rawUrl );
+
+    std::vector<wxString> candidateUrls;
+    candidateUrls.push_back( encodedUrl );
+    if( encodedUrl != rawUrl )
+        candidateUrls.push_back( rawUrl );
+
+    wxString sysCurlExe = wxS( "curl" );
+#ifdef __WXMSW__
+    const wxString winSysCurl = wxS( "C:\\Windows\\System32\\curl.exe" );
+    if( wxFileExists( winSysCurl ) )
+        sysCurlExe = wxS( "\"C:\\Windows\\System32\\curl.exe\"" );
+#endif
+
+    aOutCode = -1;
+    aOutDetail.Clear();
+
+    for( const wxString& url : candidateUrls )
+    {
+        wxString errDetail;
+
+#ifdef __WXMSW__
+        // 1. 优先用 Windows 自带 curl：绕过代理 + 跳过 Schannel 证书吊销检查 + 强制 HTTP/1.1（专治错误码 35）
+        long rc = runLantuCurlAttempt( sysCurlExe,
+                                       wxS( "--http1.1 --ssl-no-revoke --noproxy \"*\" --retry 1" ),
+                                       url, aDestPath, errDetail );
+        if( rc == 0 )
+            return true;
+
+        aOutCode   = rc;
+        aOutDetail = errDetail;
+
+        // 2. 立即回退 Windows 原生 WinINet 通道（与 Edge/浏览器共用 TLS 与代理配置，彻底兜底）
+        wxString winInetErr;
+        if( downloadLantuFileWinInet( url, aDestPath, winInetErr ) )
+            return true;
+
+        // 3. 尝试走系统代理的 curl（兼容必须通过企业代理上网的环境）
+        rc = runLantuCurlAttempt( sysCurlExe, wxS( "--http1.1 --ssl-no-revoke" ),
+                                  url, aDestPath, errDetail );
+        if( rc == 0 )
+            return true;
+
+        if( !errDetail.IsEmpty() )
+        {
+            aOutCode   = rc;
+            aOutDetail = errDetail;
+        }
+#endif
+
+        // 4. 通用 curl 兼容兜底（不带 Windows 专属参数，兼容 OpenSSL / Linux / macOS）
+        long fallbackRc = runLantuCurlAttempt( wxS( "curl" ), wxS( "--http1.1 --noproxy \"*\"" ),
+                                               url, aDestPath, errDetail );
+        if( fallbackRc == 0 )
+            return true;
+
+        fallbackRc = runLantuCurlAttempt( wxS( "curl" ), wxS( "--http1.1" ),
+                                          url, aDestPath, errDetail );
+        if( fallbackRc == 0 )
+            return true;
+
+        if( aOutDetail.IsEmpty() && !errDetail.IsEmpty() )
+        {
+            aOutCode   = fallbackRc;
+            aOutDetail = errDetail;
+        }
+        else if( aOutCode == -1 )
+        {
+            aOutCode = fallbackRc;
+        }
+    }
+
+    return false;
 }
 
 } // namespace
@@ -945,33 +1151,19 @@ int SCH_DRAWING_TOOLS::PlaceSymbol( const TOOL_EVENT& aEvent )
                 wxString tempDir = wxFileName::GetTempDir();
                 wxString tempFilePath = tempDir + wxFileName::GetPathSeparator() + safeFileStem + wxS( ".kicad_sym" );
 
-                wxString rawUrl = symbolUrl;
-                rawUrl.Trim( true ).Trim( false );
-                rawUrl.Replace( wxS( "\"" ), wxS( "" ) );
-                wxString encodedUrl = encodeLantuOssUrlPath( rawUrl );
+                long     dlErrCode = 0;
+                wxString dlErrDetail;
 
-                auto runCurlDownload = [&]( const wxString& aUrl ) -> long
+                if( !downloadLantuSymbolFile( symbolUrl, tempFilePath, dlErrCode, dlErrDetail ) )
                 {
-                    if( wxFileExists( tempFilePath ) )
-                        wxRemoveFile( tempFilePath );
+                    if( dlErrDetail.Length() > 140 )
+                        dlErrDetail = dlErrDetail.Left( 140 ) + wxS( "..." );
 
-                    wxString cmd = wxString::Format(
-                            wxS( "curl -s -g -L -f --max-time 20 -o \"%s\" \"%s\"" ), tempFilePath, aUrl );
-                    return wxExecute( cmd, wxEXEC_SYNC | wxEXEC_HIDE_CONSOLE );
-                };
-
-                long curlRes = runCurlDownload( encodedUrl );
-
-                // 若编码后下载失败且与原链接不同，回退用原始链接重试一次，兼容所有历史或已签名链接
-                if( ( curlRes != 0 || !wxFileExists( tempFilePath ) || wxFileName::GetSize( tempFilePath ) == 0 )
-                    && encodedUrl != rawUrl )
-                {
-                    curlRes = runCurlDownload( rawUrl );
-                }
-
-                if( curlRes != 0 || !wxFileExists( tempFilePath ) || wxFileName::GetSize( tempFilePath ) == 0 )
-                {
-                    m_frame->ShowInfoBarError( wxString::Format( wxS( "❌ 模型下载失败！错误码: %ld" ), curlRes ) );
+                    wxString errMsg = dlErrDetail.IsEmpty()
+                                              ? wxString::Format( wxString::FromUTF8( "❌ 模型下载失败！错误码: %ld" ), dlErrCode )
+                                              : wxString::Format( wxString::FromUTF8( "❌ 模型下载失败！错误码: %ld (%s)" ),
+                                                                  dlErrCode, dlErrDetail );
+                    m_frame->ShowInfoBarError( errMsg );
                     // 🌟 下载失败也直接 break 退出工具
                     break;
                 }
