@@ -69,6 +69,201 @@ static bool    g_lastFootprintTestsRun = false;
 static std::vector<std::pair<wxString, int>> g_lastIgnored;
 
 
+namespace
+{
+
+static bool lantuIsAsciiWordChar( wxUniChar aCh )
+{
+    return ( aCh >= wxS( 'A' ) && aCh <= wxS( 'Z' ) )
+           || ( aCh >= wxS( 'a' ) && aCh <= wxS( 'z' ) )
+           || ( aCh >= wxS( '0' ) && aCh <= wxS( '9' ) )
+           || aCh == wxS( '_' );
+}
+
+
+static void lantuReplaceAsciiToken( wxString& aText, const wxString& aFrom, const wxString& aTo )
+{
+    if( aFrom.IsEmpty() || aText.IsEmpty() )
+        return;
+
+    size_t pos = 0;
+
+    while( ( pos = aText.find( aFrom, pos ) ) != wxString::npos )
+    {
+        const bool leftOk  = ( pos == 0 ) || !lantuIsAsciiWordChar( aText[pos - 1] );
+        const size_t end   = pos + aFrom.Length();
+        const bool rightOk = ( end >= aText.Length() ) || !lantuIsAsciiWordChar( aText[end] );
+
+        if( leftOk && rightOk )
+        {
+            aText.replace( pos, aFrom.Length(), aTo );
+            pos += aTo.Length();
+        }
+        else
+        {
+            pos = end;
+        }
+    }
+}
+
+
+// 🌟 蓝兔智营：仅用于 DRC 列表与忽略测试界面的中文显示映射，不改动底层网表与板子数据
+static wxString lantuLocalizeDrcDisplayText( const wxString& aText )
+{
+    if( aText.IsEmpty() )
+        return aText;
+
+    wxString out = aText;
+
+    // 1. 常见未翻译的 DRC 规则英文短语兜底汉化
+    struct PHRASE_MAP
+    {
+        const char* en;
+        const char* zh;
+    };
+
+    static constexpr PHRASE_MAP kPhrases[] = {
+        { "Text or graphic on Edge.Cuts layer", "边框层上存在文本或图形" },
+        { "PTH inside courtyard", "占位区内存在通孔" },
+        { "NPTH inside courtyard", "占位区内存在非金属化通孔" },
+        { "Microvia stack has malformed span", "微孔叠层跨度异常" },
+        { "Microvia under microvia not filled", "叠孔微孔未填孔" },
+        { "Microvia stack too deep", "微孔叠层过深" },
+        { "Microvia too deep for its diameter", "微孔深径比超限" },
+        { "Microvia crosses core material", "微孔穿透芯板材料" },
+        { "Track connected to post-machined or backdrilled layer", "走线连接到了背钻/后加工层" },
+        { "Track endpoint not centered on via", "走线端点未对准过孔中心" },
+        { "Via-stitching zones overlap for same net", "同网络缝合过孔区域重叠" },
+        { "Footprint with pads is scaled (physical part size unchanged)", "含焊盘封装被缩放（物理器件尺寸未变）" },
+        { "Missing tuning profile", "缺少等长调整配置" },
+        { "Tuning profile track geometries", "等长调整配置走线几何规则" },
+        { "Net chain stub length out of range", "网络链分支长度超出范围" },
+        { "Net chain routed without continuous copper on the required reference layer", "网络链参考层铜皮不连续" },
+        { "Net chain nets do not have consistent tuning profile assignment", "网络链等长调整配置不一致" },
+    };
+
+    for( const auto& entry : kPhrases )
+        out.Replace( wxString::FromUTF8( entry.en ), wxString::FromUTF8( entry.zh ) );
+
+    // 2. 层名映射（与右侧外观面板、板层编辑器、物理叠层保持一致）
+    static constexpr PHRASE_MAP kLayers[] = {
+        { "F.Silkscreen", "顶层丝印层" },
+        { "B.Silkscreen", "底层丝印层" },
+        { "F.SilkS",      "顶层丝印层" },
+        { "B.SilkS",      "底层丝印层" },
+        { "F.Courtyard",  "顶层占位层" },
+        { "B.Courtyard",  "底层占位层" },
+        { "F.CrtYd",      "顶层占位层" },
+        { "B.CrtYd",      "底层占位层" },
+        { "F.Adhesive",   "顶层红胶层" },
+        { "B.Adhesive",   "底层红胶层" },
+        { "F.Adhes",      "顶层红胶层" },
+        { "B.Adhes",      "底层红胶层" },
+        { "F.Mask",       "顶层阻焊层" },
+        { "B.Mask",       "底层阻焊层" },
+        { "F.Paste",      "顶层锡膏层" },
+        { "B.Paste",      "底层锡膏层" },
+        { "F.Fab",        "顶层装配层" },
+        { "B.Fab",        "底层装配层" },
+        { "F.Cu",         "顶层" },
+        { "B.Cu",         "底层" },
+        { "Edge.Cuts",    "边框层 (板框)" },
+        { "User.Drawings","文档层" },
+        { "Dwgs.User",    "文档层" },
+        { "User.Comments","注释层" },
+        { "Cmts.User",    "注释层" },
+        { "User.Eco1",    "机械层1" },
+        { "Eco1.User",    "机械层1" },
+        { "User.Eco2",    "机械层2" },
+        { "Eco2.User",    "机械层2" },
+    };
+
+    for( const auto& entry : kLayers )
+        lantuReplaceAsciiToken( out, wxString::FromUTF8( entry.en ), wxString::FromUTF8( entry.zh ) );
+
+    // 内层 In1.Cu ~ In30.Cu -> 内层1 ~ 内层30
+    if( out.Find( wxS( ".Cu" ) ) != wxNOT_FOUND )
+    {
+        for( int i = 30; i >= 1; --i )
+        {
+            lantuReplaceAsciiToken( out, wxString::Format( wxS( "In%d.Cu" ), i ),
+                                    wxString::FromUTF8( "内层" ) + wxString::Format( wxS( "%d" ), i ) );
+        }
+    }
+
+    // 自定义层 User.1 ~ User.45 -> 自定义层1 ~ 自定义层45
+    if( out.Find( wxS( "User." ) ) != wxNOT_FOUND )
+    {
+        for( int i = 45; i >= 1; --i )
+        {
+            lantuReplaceAsciiToken( out, wxString::Format( wxS( "User.%d" ), i ),
+                                    wxString::FromUTF8( "自定义层" ) + wxString::Format( wxS( "%d" ), i ) );
+        }
+    }
+
+    // 3. 焊盘/孔类型缩写汉化（先替换 NPTH 再替换 PTH，避免子串冲突）
+    lantuReplaceAsciiToken( out, wxS( "NPTH" ), wxString::FromUTF8( "非金属化通孔" ) );
+    lantuReplaceAsciiToken( out, wxS( "PTH" ),  wxString::FromUTF8( "通孔" ) );
+    lantuReplaceAsciiToken( out, wxS( "SMD" ),  wxString::FromUTF8( "贴片" ) );
+
+    // 4. 原理图悬空引脚自动生成的虚拟网络名汉化：[unconnected-(U4-VDD-PadA2)] -> [未连接-(U4-VDD-焊盘A2)]
+    const wxString unconnPrefix = wxS( "unconnected-(" );
+    const wxString cnUnconn     = wxString::FromUTF8( "未连接-(" );
+    const wxString cnPadTag     = wxString::FromUTF8( "-焊盘" );
+
+    size_t uPos = 0;
+
+    while( ( uPos = out.find( unconnPrefix, uPos ) ) != wxString::npos )
+    {
+        out.replace( uPos, unconnPrefix.Length(), cnUnconn );
+
+        size_t closePos = out.find( wxS( ')' ), uPos + cnUnconn.Length() );
+
+        if( closePos != wxString::npos )
+        {
+            size_t padPos = out.rfind( wxS( "-Pad" ), closePos );
+
+            if( padPos != wxString::npos && padPos >= uPos + cnUnconn.Length() )
+            {
+                out.replace( padPos, 4, cnPadTag );
+                closePos += cnPadTag.Length() - 4;
+            }
+
+            uPos = closePos + 1;
+        }
+        else
+        {
+            uPos += cnUnconn.Length();
+        }
+    }
+
+    return out;
+}
+
+
+class LANTU_DRC_TREE_MODEL : public RC_TREE_MODEL
+{
+public:
+    using RC_TREE_MODEL::RC_TREE_MODEL;
+
+    void GetValue( wxVariant& aVariant, const wxDataViewItem& aItem, unsigned int aCol ) const override
+    {
+        RC_TREE_MODEL::GetValue( aVariant, aItem, aCol );
+
+        if( aVariant.GetType() == wxS( "string" ) )
+        {
+            wxString val = aVariant.GetString();
+
+            // 跳过纯超链接文本，避免破坏可点击链接
+            if( !val.StartsWith( wxS( "http://" ) ) && !val.StartsWith( wxS( "https://" ) ) )
+                aVariant = lantuLocalizeDrcDisplayText( val );
+        }
+    }
+};
+
+} // namespace
+
+
 DIALOG_DRC::DIALOG_DRC( PCB_EDIT_FRAME* aEditorFrame, wxWindow* aParent ) :
         DIALOG_DRC_BASE( aParent ),
         PROGRESS_REPORTER_BASE( 1 ),
@@ -115,7 +310,7 @@ DIALOG_DRC::DIALOG_DRC( PCB_EDIT_FRAME* aEditorFrame, wxWindow* aParent ) :
 
     auto installModel = [this]( RC_TREE_MODEL*& aModel, wxDataViewCtrl* aCtrl )
     {
-        aModel = new RC_TREE_MODEL( m_frame, aCtrl );
+        aModel = new LANTU_DRC_TREE_MODEL( m_frame, aCtrl );
         aModel->EnableHyperlinks( true );
         aCtrl->AssociateModel( aModel );
         installLinkHandlers( aCtrl );
@@ -142,7 +337,7 @@ DIALOG_DRC::DIALOG_DRC( PCB_EDIT_FRAME* aEditorFrame, wxWindow* aParent ) :
         {
             wxListItem listItem;
             listItem.SetId( m_ignoredList->GetItemCount() );
-            listItem.SetText( str );
+            listItem.SetText( lantuLocalizeDrcDisplayText( str ) );
             listItem.SetData( code );
 
             m_ignoredList->InsertItem( listItem );
@@ -497,7 +692,7 @@ void DIALOG_DRC::OnRunDRCClick( wxCommandEvent& aEvent )
         {
             wxListItem listItem;
             listItem.SetId( m_ignoredList->GetItemCount() );
-            listItem.SetText( wxT( " • " ) + item.get().GetErrorText( true ) );
+            listItem.SetText( wxT( " • " ) + lantuLocalizeDrcDisplayText( item.get().GetErrorText( true ) ) );
             listItem.SetData( item.get().GetErrorCode() );
 
             m_ignoredList->InsertItem( listItem );
@@ -879,19 +1074,19 @@ void DIALOG_DRC::OnDRCItemRClick( wxDataViewEvent& aEvent )
     {
         menu.Append( ID_SET_SEVERITY_TO_ERROR,
                      wxString::Format( _( "Change severity to Error for all '%s' violations" ),
-                                       rcItem->GetErrorText( true ) ),
+                                       lantuLocalizeDrcDisplayText( rcItem->GetErrorText( true ) ) ),
                      _( "Violation severities can also be edited in Board Setup" ) );
     }
     else
     {
         menu.Append( ID_SET_SEVERITY_TO_WARNING,
                      wxString::Format( _( "Change severity to Warning for all '%s' violations" ),
-                                       rcItem->GetErrorText( true ) ),
+                                       lantuLocalizeDrcDisplayText( rcItem->GetErrorText( true ) ) ),
                      _( "Violation severities can also be edited in Board Setup" ) );
     }
 
     menu.Append( ID_SET_SEVERITY_TO_IGNORE,
-                 wxString::Format( _( "Ignore all '%s' violations" ), rcItem->GetErrorText( true ) ),
+                 wxString::Format( _( "Ignore all '%s' violations" ), lantuLocalizeDrcDisplayText( rcItem->GetErrorText( true ) ) ),
                  _( "Violations will not be checked or reported" ) );
 
     menu.AppendSeparator();
@@ -1069,7 +1264,7 @@ void DIALOG_DRC::OnDRCItemRClick( wxDataViewEvent& aEvent )
 
         wxListItem listItem;
         listItem.SetId( m_ignoredList->GetItemCount() );
-        listItem.SetText( wxT( " • " ) + rcItem->GetErrorText( true ) );
+        listItem.SetText( wxT( " • " ) + lantuLocalizeDrcDisplayText( rcItem->GetErrorText( true ) ) );
         listItem.SetData( rcItem->GetErrorCode() );
 
         m_ignoredList->InsertItem( listItem );

@@ -37,6 +37,15 @@
 
 const int bdsSchemaVersion = 3;
 
+// 🌟 蓝兔智营：适配现代细间距芯片与 2/4/6 层常规打样工艺的出厂默认设计规则约束（单位：mm）
+static constexpr double LANTU_DEFAULT_TRACKMINWIDTH       = 0.1;  // 最小走线宽度 0.1mm (约 4 mil)
+static constexpr double LANTU_DEFAULT_VIASMINSIZE         = 0.4;  // 最小过孔外径 0.4mm
+static constexpr double LANTU_DEFAULT_MINTHROUGHDRILL     = 0.2;  // 最小钻孔孔径 0.2mm
+static constexpr double LANTU_DEFAULT_VIASMINANNULARWIDTH = ( LANTU_DEFAULT_VIASMINSIZE - LANTU_DEFAULT_MINTHROUGHDRILL ) / 2.0; // 最小孔环宽度 0.1mm
+static constexpr double LANTU_DEFAULT_HOLECLEARANCE       = 0.2;  // 铜到孔间距 0.2mm
+static constexpr double LANTU_DEFAULT_HOLETOHOLEMIN       = 0.2;  // 孔到孔间距 0.2mm
+static constexpr double LANTU_DEFAULT_COPPEREDGECLEARANCE = 0.3;  // 铜箔到板边间距 0.3mm
+
 
 BOARD_DESIGN_SETTINGS::BOARD_DESIGN_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
         NESTED_SETTINGS( "board_design_settings", bdsSchemaVersion, aParent, aPath )
@@ -138,8 +147,8 @@ BOARD_DESIGN_SETTINGS::BOARD_DESIGN_SETTINGS( JSON_SETTINGS* aParent, const std:
 
     m_useCustomTrackVia = false;
     m_customTrackWidth  = pcbIUScale.mmToIU( DEFAULT_CUSTOMTRACKWIDTH );
-    m_customViaSize.m_Diameter = pcbIUScale.mmToIU( DEFAULT_VIASMINSIZE );
-    m_customViaSize.m_Drill = pcbIUScale.mmToIU( DEFAULT_MINTHROUGHDRILL );
+    m_customViaSize.m_Diameter = pcbIUScale.mmToIU( LANTU_DEFAULT_VIASMINSIZE );
+    m_customViaSize.m_Drill = pcbIUScale.mmToIU( LANTU_DEFAULT_MINTHROUGHDRILL );
 
     m_useCustomDiffPair = false;
     m_customDiffPair.m_Width = pcbIUScale.mmToIU( DEFAULT_CUSTOMDPAIRWIDTH );
@@ -148,15 +157,15 @@ BOARD_DESIGN_SETTINGS::BOARD_DESIGN_SETTINGS( JSON_SETTINGS* aParent, const std:
 
     m_MinClearance        = pcbIUScale.mmToIU( DEFAULT_MINCLEARANCE );
     m_MinConn             = pcbIUScale.mmToIU( DEFAULT_MINCONNECTION );
-    m_TrackMinWidth       = pcbIUScale.mmToIU( DEFAULT_TRACKMINWIDTH );
-    m_ViasMinAnnularWidth = pcbIUScale.mmToIU( DEFAULT_VIASMINSIZE - DEFAULT_MINTHROUGHDRILL ) / 2;
-    m_ViasMinSize         = pcbIUScale.mmToIU( DEFAULT_VIASMINSIZE );
-    m_MinThroughDrill     = pcbIUScale.mmToIU( DEFAULT_MINTHROUGHDRILL );
-    m_MicroViasMinSize = pcbIUScale.mmToIU( DEFAULT_MICROVIASMINSIZE );
+    m_TrackMinWidth       = pcbIUScale.mmToIU( LANTU_DEFAULT_TRACKMINWIDTH );
+    m_ViasMinAnnularWidth = pcbIUScale.mmToIU( LANTU_DEFAULT_VIASMINANNULARWIDTH );
+    m_ViasMinSize         = pcbIUScale.mmToIU( LANTU_DEFAULT_VIASMINSIZE );
+    m_MinThroughDrill     = pcbIUScale.mmToIU( LANTU_DEFAULT_MINTHROUGHDRILL );
+    m_MicroViasMinSize    = pcbIUScale.mmToIU( DEFAULT_MICROVIASMINSIZE );
     m_MicroViasMinDrill   = pcbIUScale.mmToIU( DEFAULT_MICROVIASMINDRILL );
-    m_CopperEdgeClearance = pcbIUScale.mmToIU( DEFAULT_COPPEREDGECLEARANCE );
-    m_HoleClearance       = pcbIUScale.mmToIU( DEFAULT_HOLECLEARANCE );
-    m_HoleToHoleMin       = pcbIUScale.mmToIU( DEFAULT_HOLETOHOLEMIN );
+    m_CopperEdgeClearance = pcbIUScale.mmToIU( LANTU_DEFAULT_COPPEREDGECLEARANCE );
+    m_HoleClearance       = pcbIUScale.mmToIU( LANTU_DEFAULT_HOLECLEARANCE );
+    m_HoleToHoleMin       = pcbIUScale.mmToIU( LANTU_DEFAULT_HOLETOHOLEMIN );
     m_SilkClearance       = pcbIUScale.mmToIU( DEFAULT_SILKCLEARANCE );
     m_MinResolvedSpokes   = DEFAULT_MINRESOLVEDSPOKES;
     m_MinSilkTextHeight   = pcbIUScale.mmToIU( DEFAULT_SILK_TEXT_SIZE * 0.8 );
@@ -201,8 +210,9 @@ BOARD_DESIGN_SETTINGS::BOARD_DESIGN_SETTINGS( JSON_SETTINGS* aParent, const std:
 
     m_DRCSeverities[ DRCE_FOOTPRINT_TYPE_MISMATCH ] = RPT_SEVERITY_IGNORE;
 
-    m_DRCSeverities[ DRCE_LIB_FOOTPRINT_ISSUES ] = RPT_SEVERITY_WARNING;
-    m_DRCSeverities[ DRCE_LIB_FOOTPRINT_MISMATCH ] = RPT_SEVERITY_WARNING;
+    // 🌟 蓝兔智营：封装来自云端动态库 LantuBOM，默认忽略本地库缺失与不一致的假警告
+    m_DRCSeverities[ DRCE_LIB_FOOTPRINT_ISSUES ] = RPT_SEVERITY_IGNORE;
+    m_DRCSeverities[ DRCE_LIB_FOOTPRINT_MISMATCH ] = RPT_SEVERITY_IGNORE;
 
     m_DRCSeverities[ DRCE_CONNECTION_WIDTH ] = RPT_SEVERITY_WARNING;
 
@@ -294,19 +304,19 @@ BOARD_DESIGN_SETTINGS::BOARD_DESIGN_SETTINGS( JSON_SETTINGS* aParent, const std:
             pcbIUScale.mmToIU( 0.00 ), pcbIUScale.mmToIU( 100.0 ), pcbIUScale.MM_PER_IU ) );
 
     m_params.emplace_back( new PARAM_SCALED<int>( "rules.min_track_width",
-            &m_TrackMinWidth, pcbIUScale.mmToIU( DEFAULT_TRACKMINWIDTH ),
+            &m_TrackMinWidth, pcbIUScale.mmToIU( LANTU_DEFAULT_TRACKMINWIDTH ),
             pcbIUScale.mmToIU( 0.00 ), pcbIUScale.mmToIU( 25.0 ), pcbIUScale.MM_PER_IU ) );
 
     m_params.emplace_back( new PARAM_SCALED<int>( "rules.min_via_annular_width",
-            &m_ViasMinAnnularWidth, pcbIUScale.mmToIU( DEFAULT_VIASMINSIZE ),
+            &m_ViasMinAnnularWidth, pcbIUScale.mmToIU( LANTU_DEFAULT_VIASMINANNULARWIDTH ),
             pcbIUScale.mmToIU( 0.00 ), pcbIUScale.mmToIU( 25.0 ), pcbIUScale.MM_PER_IU ) );
 
     m_params.emplace_back( new PARAM_SCALED<int>( "rules.min_via_diameter",
-            &m_ViasMinSize, pcbIUScale.mmToIU( DEFAULT_VIASMINSIZE ),
+            &m_ViasMinSize, pcbIUScale.mmToIU( LANTU_DEFAULT_VIASMINSIZE ),
             pcbIUScale.mmToIU( 0.00 ), pcbIUScale.mmToIU( 25.0 ), pcbIUScale.MM_PER_IU ) );
 
     m_params.emplace_back( new PARAM_SCALED<int>( "rules.min_through_hole_diameter",
-            &m_MinThroughDrill, pcbIUScale.mmToIU( DEFAULT_MINTHROUGHDRILL ),
+            &m_MinThroughDrill, pcbIUScale.mmToIU( LANTU_DEFAULT_MINTHROUGHDRILL ),
             pcbIUScale.mmToIU( 0.00 ), pcbIUScale.mmToIU( 25.0 ), pcbIUScale.MM_PER_IU ) );
 
     m_params.emplace_back( new PARAM_SCALED<int>( "rules.min_microvia_diameter",
@@ -318,11 +328,11 @@ BOARD_DESIGN_SETTINGS::BOARD_DESIGN_SETTINGS( JSON_SETTINGS* aParent, const std:
             pcbIUScale.mmToIU( 0.00 ), pcbIUScale.mmToIU( 10.0 ), pcbIUScale.MM_PER_IU ) );
 
     m_params.emplace_back( new PARAM_SCALED<int>( "rules.min_hole_to_hole",
-            &m_HoleToHoleMin, pcbIUScale.mmToIU( DEFAULT_HOLETOHOLEMIN ),
+            &m_HoleToHoleMin, pcbIUScale.mmToIU( LANTU_DEFAULT_HOLETOHOLEMIN ),
             pcbIUScale.mmToIU( 0.00 ), pcbIUScale.mmToIU( 10.0 ), pcbIUScale.MM_PER_IU ) );
 
     m_params.emplace_back( new PARAM_SCALED<int>( "rules.min_hole_clearance",
-            &m_HoleClearance, pcbIUScale.mmToIU( DEFAULT_HOLECLEARANCE ),
+            &m_HoleClearance, pcbIUScale.mmToIU( LANTU_DEFAULT_HOLECLEARANCE ),
             pcbIUScale.mmToIU( 0.00 ), pcbIUScale.mmToIU( 100.0 ), pcbIUScale.MM_PER_IU ) );
 
     m_params.emplace_back( new PARAM_SCALED<int>( "rules.min_silk_clearance",
@@ -351,7 +361,7 @@ BOARD_DESIGN_SETTINGS::BOARD_DESIGN_SETTINGS( JSON_SETTINGS* aParent, const std:
     // Note: a clearance of -0.01 is a flag indicating we should use the legacy (pre-6.0) method
     // based on the edge cut thicknesses.
     m_params.emplace_back( new PARAM_SCALED<int>( "rules.min_copper_edge_clearance",
-            &m_CopperEdgeClearance, pcbIUScale.mmToIU( DEFAULT_COPPEREDGECLEARANCE ),
+            &m_CopperEdgeClearance, pcbIUScale.mmToIU( LANTU_DEFAULT_COPPEREDGECLEARANCE ),
             pcbIUScale.mmToIU( -0.01 ), pcbIUScale.mmToIU( 25.0 ), pcbIUScale.MM_PER_IU ) );
 
     m_params.emplace_back( new PARAM_LAMBDA<nlohmann::json>( "rule_severities",
